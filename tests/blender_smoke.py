@@ -104,6 +104,7 @@ from tests.test_native_level_material import (
     _object as _core_object,
 )
 from tests.test_native_weapons import WORLD_MODEL, make_weapon_core
+from tools.kz_level_preview import _texture_investigation
 
 
 _IDENTITY_MATRIX = (
@@ -699,6 +700,115 @@ def _check_reimport_keeps_unsampled_images() -> None:
             image.name for image in images.values()
         } - _saved_image_names()
         assert not missing, (import_count, missing)
+
+
+def _check_texture_log() -> None:
+    """The texture log accepts every connected UV route and preview mode."""
+
+    texture_object, payload = _index8_texture(
+        key_index=0,
+        object_id=0x00ABF000,
+        stream_offset=0,
+    )
+    material_object = _core_object(
+        key_index=1,
+        type_name="Material",
+        object_id=0x00ABF100,
+        blob=(
+            struct.pack("<I", 1)
+            + bytes(0x14)
+            + _layer(0x00ABF000)
+            + struct.pack("<2I", 0x12345678, 0)
+        ),
+    )
+    material_set = parse_selected_material_set(
+        (texture_object, material_object),
+        payload,
+        (0x00ABF100,),
+    )
+    (source_material,) = material_set.materials
+    (source_layer,) = source_material.layers
+    transform = (0.25, 0.0, 0.0, 1.0, 0.25, 0.0)
+    cases = (
+        ("connected-native-uv0", 0, 0, None),
+        ("connected-native-uv0-mixed-axis-wrap", 0, 1, None),
+        ("connected-native-uv0-bounded-axis-transform6f", 0, 0, transform),
+        (
+            "connected-native-uv0-bounded-axis-transform6f-mixed-axis-wrap",
+            0,
+            1,
+            transform,
+        ),
+    )
+    native_materials = tuple(
+        replace(
+            source_material,
+            object_id=0x00ABF100 + index,
+            layers=(
+                replace(
+                    source_layer,
+                    coordinate_selector=0,
+                    wrap_s=wrap_s,
+                    wrap_t=wrap_t,
+                    matrix_4x4=None,
+                    transform_6f=transform_6f,
+                ),
+            ),
+        )
+        for index, (_, wrap_s, wrap_t, transform_6f) in enumerate(cases)
+    )
+    materials, _ = create_native_materials(
+        material_set.logical_textures,
+        material_set.animated_textures,
+        native_materials,
+        selected_texture_tokens=(0x00ABF000,),
+        asset_path="levels/synthetic.texturelog.core",
+        source_path=None,
+    )
+    # The mesh has no UV layers, so each use must report Native UV0 missing.
+    mesh = bpy.data.meshes.new("Texture Log")
+    for material in materials.values():
+        mesh.materials.append(material)
+    preview_modes = (
+        "layer0-write",
+        "diagnostic-color-layer0",
+        "diagnostic-v4-8-color-layer0",
+        "single-layer-index8-alphaadd-v4-8",
+    )
+    for native, preview_mode in zip(native_materials, preview_modes):
+        materials[native.object_id]["killzone_preview_mode"] = preview_mode
+    material_tokens = tuple(material.object_id for material in native_materials)
+    report = _texture_investigation(
+        SimpleNamespace(
+            level=SimpleNamespace(
+                logical_textures=material_set.logical_textures,
+                materials=native_materials,
+                material_plan=NativeLevelMaterialPlan(
+                    direct_material_tokens=material_tokens,
+                    instance_material_tokens=(),
+                    direct_texture_tokens=(0x00ABF000,),
+                    instance_texture_tokens=(),
+                ),
+                source_core_sha256="1" * 64,
+            ),
+            objects=(bpy.data.objects.new("Texture Log", mesh),),
+        )
+    )
+    (texture_record,) = report["textures"]
+    usages = texture_record["usages"]
+    assert [usage["coordinate_route_status"] for usage in usages] == [
+        case[0] for case in cases
+    ]
+    assert all(
+        "missing-native-uv0-on-1-user-meshes" in usage["reasons"]
+        for usage in usages
+    )
+    assert [usage["render_status"] for usage in usages] == [
+        "diagnostic-write-preview",
+        "diagnostic-color-preview",
+        "diagnostic-color-preview",
+        "bounded-alphaadd-preview",
+    ]
 
 
 def _check_linked_static_weapon() -> None:
@@ -2796,6 +2906,7 @@ def run() -> None:
 
         _check_packed_level_images_and_reuse()
         _check_reimport_keeps_unsampled_images()
+        _check_texture_log()
         _check_linked_static_weapon()
         _check_artist_material_modes()
         _check_failed_import_rollback()

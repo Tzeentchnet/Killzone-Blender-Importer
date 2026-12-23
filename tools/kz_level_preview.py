@@ -8,6 +8,7 @@ from collections import Counter, defaultdict
 import json
 import math
 from pathlib import Path, PurePosixPath
+import re
 import sys
 from typing import Sequence
 
@@ -400,6 +401,13 @@ def _report(
     }
 
 
+def _native_uv_index(route_status: str) -> int | None:
+    """Return the UV index of a connected route, ignoring status suffixes."""
+
+    match = re.match(r"connected-native-uv(\d+)(?:-|$)", route_status)
+    return int(match.group(1)) if match else None
+
+
 def _texture_investigation(
     result: NativeLevelImportResult,
 ) -> dict[str, object]:
@@ -545,7 +553,10 @@ def _texture_investigation(
                 elif preview_mode == "layer0-write":
                     render_status = "diagnostic-write-preview"
                 elif str(preview_mode).startswith(
-                    "diagnostic-color-layer"
+                    (
+                        "diagnostic-color-layer",
+                        "diagnostic-v4-8-color-layer",
+                    )
                 ):
                     render_status = "diagnostic-color-preview"
                 else:
@@ -617,12 +628,12 @@ def _texture_investigation(
                     reasons.append(
                         "color-layer-preview-is-diagnostic-not-native-final"
                     )
-                if not route_status.startswith("connected-native-uv"):
+                uv_index = _native_uv_index(route_status)
+                if uv_index is None:
                     reasons.append(
                         f"coordinate-route-{route_status}"
                     )
                 else:
-                    uv_index = int(route_status.rsplit("uv", 1)[1])
                     uv_name = f"Native UV{uv_index}"
                     missing_uv_users = sum(
                         mesh.uv_layers.get(uv_name) is None
