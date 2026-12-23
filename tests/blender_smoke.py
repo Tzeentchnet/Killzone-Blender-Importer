@@ -54,6 +54,7 @@ from io_scene_killzone.core.native_skinned_geometry import (
 from io_scene_killzone.core.native_skinned_model import (
     NativeSkinnedModel,
     NativeSkinnedResourceNode,
+    parse_native_skinned_model,
 )
 from io_scene_killzone.core.native_static_model import NativeStaticModel
 from io_scene_killzone.core.native_asset_catalog import (
@@ -102,6 +103,7 @@ from tests.test_native_level_material import (
     _layer,
     _object as _core_object,
 )
+from tests.test_native_weapons import WORLD_MODEL, make_weapon_core
 
 
 _IDENTITY_MATRIX = (
@@ -617,6 +619,139 @@ def _check_packed_level_images_and_reuse() -> None:
         for image in bpy.data.images
     )
     assert image_count == 1
+
+
+def _saved_image_names() -> set[str]:
+    """Save a copy of the session and list the images Blender kept."""
+
+    with tempfile.TemporaryDirectory() as directory:
+        path = str(Path(directory) / "saved.blend")
+        bpy.ops.wm.save_as_mainfile(filepath=path, copy=True)
+        with bpy.data.libraries.load(path) as (saved, _):
+            return set(saved.images)
+
+
+def _check_reimport_keeps_unsampled_images() -> None:
+    """Later AnimatedTexture frames must survive repeated imports.
+
+    No material node samples them, so only a fake user keeps them in the
+    saved file. Re-importing once cleared it and silently lost the images.
+    """
+
+    frame_tokens = (0x00ABE000, 0x00ABE001, 0x00ABE002)
+    payload = b""
+    objects = []
+    for index, token in enumerate(frame_tokens):
+        texture_object, texture_payload = _index8_texture(
+            key_index=index,
+            object_id=token,
+            stream_offset=len(payload),
+        )
+        objects.append(texture_object)
+        payload += texture_payload
+    objects.append(
+        _core_object(
+            key_index=3,
+            type_name="AnimatedTexture",
+            object_id=0x00ABE100,
+            blob=struct.pack("<I", len(frame_tokens))
+            + bytes(0x1C)
+            + b"".join(
+                struct.pack("<If", token, 0.1) for token in frame_tokens
+            ),
+        )
+    )
+    objects.append(
+        _core_object(
+            key_index=4,
+            type_name="Material",
+            object_id=0x00ABE200,
+            blob=(
+                struct.pack("<I", 1)
+                + bytes(0x14)
+                + _layer(0x00ABE100)
+                + struct.pack("<2I", 0x12345678, 0)
+            ),
+        )
+    )
+    material_set = parse_selected_material_set(
+        tuple(objects),
+        payload,
+        (0x00ABE200,),
+    )
+    mesh = bpy.data.meshes.new("Animated Frames")
+    bpy.context.scene.collection.objects.link(
+        bpy.data.objects.new("Animated Frames", mesh)
+    )
+    for import_count in range(1, 4):
+        materials, images = create_native_materials(
+            material_set.logical_textures,
+            material_set.animated_textures,
+            material_set.materials,
+            selected_texture_tokens=frame_tokens,
+            asset_path="levels/synthetic.animated.core",
+            source_path=None,
+        )
+        mesh.materials.append(materials[0x00ABE200])
+        assert len(images) == len(frame_tokens)
+        assert all(image.users >= 1 for image in images.values())
+        missing = {
+            image.name for image in images.values()
+        } - _saved_image_names()
+        assert not missing, (import_count, missing)
+
+
+def _check_linked_static_weapon() -> None:
+    """A linked weapon mesh follows its bone at its runtime size."""
+
+    # Retail gun_bone records use this 1/20 inverse-bind scale.
+    core, stream = make_weapon_core(bone_scale=0.05)
+    model = parse_native_skinned_model(core, stream, root_token=WORLD_MODEL)
+    result = import_native_skinned_model_data(
+        bpy.context,
+        model,
+        model_path="synthetic/allweapons.default.core",
+    )
+    assert result.root_collection["killzone_mesh_part_count"] == 1
+    (weapon,) = result.mesh_objects
+    assert weapon["killzone_linked_bone"] == "Child"
+    assert len(weapon.data.polygons) == 2
+    assert weapon.data.materials[0]["killzone_core_local_token"] == (
+        "0x00005556"
+    )
+    group = weapon.vertex_groups["Child"]
+    assert all(
+        [(entry.group, entry.weight) for entry in vertex.groups]
+        == [(group.index, 1.0)]
+        for vertex in weapon.data.vertices
+    )
+
+    source = [
+        vertex.position
+        for packet in model.linked_parts[0].leaves[0].regular.packets
+        for vertex in packet.vertices
+    ]
+
+    def width(points: object) -> float:
+        values = [point[0] for point in points]
+        return max(values) - min(values)
+
+    # Bind data keeps the serialized 20x rest scale; the starting pose
+    # cancels it, as live unit-scale bone matrices do in game.
+    assert abs(width(v.co for v in weapon.data.vertices) - 40.0) < 1.0e-3
+    bpy.context.view_layer.update()
+    placed = _evaluated_coordinates(weapon)
+    assert abs(width(placed) - width(source)) < 1.0e-4
+    pose_bone = result.armature_object.pose.bones["Child"]
+    pose_bone.location.x += 1.0
+    bpy.context.view_layer.update()
+    moved = _evaluated_coordinates(weapon)
+    offsets = [after - before for before, after in zip(placed, moved)]
+    assert all(
+        abs(offset.length - 1.0) < 1.0e-3
+        and (offset - offsets[0]).length < 1.0e-3
+        for offset in offsets
+    )
 
 
 def _check_artist_material_modes() -> None:
@@ -2660,6 +2795,8 @@ def run() -> None:
             assert sized_image_node.extension == "EXTEND"
 
         _check_packed_level_images_and_reuse()
+        _check_reimport_keeps_unsampled_images()
+        _check_linked_static_weapon()
         _check_artist_material_modes()
         _check_failed_import_rollback()
         _check_native_v4_8_colors_are_exact()

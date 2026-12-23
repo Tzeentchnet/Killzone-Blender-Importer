@@ -118,8 +118,17 @@ enabled by default if the optimized Blender-writing stage fails. Native
 decoding, pose evaluation, and decomposition validation are shared by both
 writers. The animation decomposition tolerance defaults to `0.05`.
 
-Version 0.15.0 uses asset-cache schema 2 to store lightweight clip identities
-and durations. Run **Scan / Rescan Importable Assets** once after upgrading.
+The asset cache uses schema 3, which adds weapon models and their names. Run
+**Scan / Rescan Importable Assets** once after upgrading from 0.15.0 or
+earlier.
+
+Weapons are in `allweapons.default.core` and appear as, for example,
+**Weapon M82 World** or **Weapon M82 1st Person**. That Core also contains
+more than 1,500 animation clips, all selected by default. Press **None**, then
+select only the clips you need, before importing a weapon. Entries ending in
+**Mesh** are the same weapon as a static model without a Skeleton. Other static
+parts in this Core have no serialized weapon name and are listed by object
+token.
 
 For example, `entity.player.3rd.luger.core` contains 174 compatible clips. On
 the validation machine, importing all of them improved from an estimated

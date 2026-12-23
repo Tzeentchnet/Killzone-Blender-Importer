@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 import hashlib
 import math
@@ -673,6 +674,42 @@ def parse_native_level_sections(
     return header, sections
 
 
+def collapse_equivalent_mesh_resources(
+    objects: Iterable[NativeCoreObject],
+    read_stream: Callable[[int, int], bytes],
+) -> tuple[NativeCoreObject, ...]:
+    """Keep the first copy of each byte-identical repeated mesh resource.
+
+    ``allweapons.default.core`` repeats shared ammo and shell meshes once per
+    weapon under one token. A copy is dropped only when its type, token,
+    serialized blob, and owned CoreStream bytes all match, so conflicting
+    definitions stay visible and still fail token resolution. Other object
+    types pass through untouched.
+    ``read_stream`` receives an absolute CoreStream offset and size.
+    """
+
+    kept: list[NativeCoreObject] = []
+    by_identity: dict[tuple[str, int], list[NativeCoreObject]] = {}
+    for obj in objects:
+        if not obj.type_name.endswith("MeshResource"):
+            kept.append(obj)
+            continue
+        candidates = by_identity.setdefault(
+            (obj.type_name, obj.object_id), []
+        )
+        if any(
+            obj.blob == other.blob
+            and obj.stream_size == other.stream_size
+            and read_stream(obj.stream_offset, obj.stream_size)
+            == read_stream(other.stream_offset, other.stream_size)
+            for other in candidates
+        ):
+            continue
+        candidates.append(obj)
+        kept.append(obj)
+    return tuple(kept)
+
+
 def _resolve_resource_token(
     token: int,
     nodes: tuple[NativeStaticResourceNode, ...],
@@ -1233,6 +1270,20 @@ def expand_native_static_resource(
     if root_key not in native_static_resource_roots(resources):
         raise CoreFormatError("Selected static resource is not a graph root")
     return _expand_resource(root_key, nodes_by_key, {}, set())
+
+
+def expand_native_static_token(
+    token: int,
+    resources: tuple[NativeStaticResourceNode, ...],
+) -> tuple[NativeObjectKey, ...]:
+    """Expand the default-LOD leaves of a referenced static resource."""
+
+    return _expand_resource(
+        _resolve_resource_token(token, resources).key,
+        {node.key: node for node in resources},
+        {},
+        set(),
+    )
 
 
 def build_static_render_plan(

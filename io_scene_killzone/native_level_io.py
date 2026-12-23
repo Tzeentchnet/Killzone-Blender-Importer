@@ -11,7 +11,7 @@ import struct
 import time
 
 import bpy
-from mathutils import Matrix
+from mathutils import Matrix, Vector
 
 from . import ADDON_VERSION
 from .core.native_level import (
@@ -2621,8 +2621,11 @@ def create_native_materials(
     }
     # Material nodes keep their images alive. Only images no node samples,
     # such as later AnimatedTexture frames, need a fake user to be saved.
+    # Never clear one here: a reused image may have no other user, and
+    # Blender drops zero-user images when the file is saved.
     for image in images_by_token.values():
-        image.use_fake_user = image.users == 0
+        if image.users == 0:
+            image.use_fake_user = True
     return materials_by_token, images_by_token
 
 
@@ -2657,7 +2660,11 @@ def _build_resource_mesh(
     node: NativeStaticResourceNode,
     materials_by_token: dict[int, bpy.types.Material],
     fallback_material: bpy.types.Material,
+    *,
+    transform: Matrix | None = None,
 ) -> tuple[bpy.types.Mesh, int]:
+    """Build one static leaf mesh, optionally baking in ``transform``."""
+
     resource = node.regular
     if resource is None:
         raise ValueError("Only regular static leaves can create Blender meshes")
@@ -2714,6 +2721,16 @@ def _build_resource_mesh(
             for first, second, third in packet.triangles
         )
         material_ids.extend((material_id,) * len(packet.triangles))
+
+    if transform is not None:
+        normal_transform = transform.to_3x3()
+        positions = [
+            tuple(transform @ Vector(position)) for position in positions
+        ]
+        normals = [
+            tuple((normal_transform @ Vector(normal)).normalized())
+            for normal in normals
+        ]
 
     mesh, winding_corrections, uv_count = build_native_mesh(
         f"Static 0x{node.object_id:08X} "

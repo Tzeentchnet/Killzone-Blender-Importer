@@ -17,6 +17,7 @@ from .native_level import (
     NativeStaticRenderPlan,
     NativeStaticResourceNode,
     build_static_model_render_plan,
+    collapse_equivalent_mesh_resources,
     expand_native_static_resource,
     native_static_resource_roots,
     parse_native_core_sections,
@@ -97,13 +98,17 @@ def parse_native_static_model(
         len(corestream_data),
     )
     objects = tuple(obj for section in sections for obj in section.objects)
-    graph = parse_native_static_resources(objects)
+    static_objects = collapse_equivalent_mesh_resources(
+        objects,
+        lambda offset, size: corestream_data[offset : offset + size],
+    )
+    graph = parse_native_static_resources(static_objects)
     if not graph:
         raise CoreFormatError("Native static model has no supported resources")
     root = _select_root(graph, root_token)
     selected_leaf_keys = set(expand_native_static_resource(root.key, graph))
     resources = parse_native_static_resources(
-        objects,
+        static_objects,
         corestream_data,
         decode_keys=selected_leaf_keys,
     )

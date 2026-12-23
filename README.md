@@ -1,7 +1,7 @@
 # Killzone Asset Tools for Blender
 
 Killzone Asset Tools is a Blender extension and companion toolkit for
-inspecting and importing Killzone assets. It targets **Blender 5.2.x** and
+inspecting and importing Killzone assets. It targets **Blender 5.2 or later** and
 uses strict, bounded parsers so that measured behavior stays separate from
 unverified assumptions.
 
@@ -15,6 +15,12 @@ known unknowns, see the
 
 ## Highlights
 
+- **Weapon models (0.16.0)** — the scan now lists the weapons in
+  `allweapons.default.core` by name, in 1st-person and world versions. Weapon
+  meshes attached to a single bone follow that bone's animation.
+- **Images survive re-importing (0.16.0)** — importing an asset again no
+  longer drops textures that no material node samples when the `.blend` is
+  saved.
 - **Asset browser improvements (0.15.0)** — scan progress is visible in
   Blender, skipped candidates can be inspected, cache lookups avoid repeatedly
   copying large JSON strings, and the sidebar now has collapsible map, model,
@@ -103,6 +109,7 @@ bounded visible material previews:
 | Native background and embedded textures | Proven indexed, alpha, RGB, and RGBA encodings; read-only |
 | Native static level geometry | Experimental default-LOD graph with direct and instanced occurrences |
 | Native skinned characters and Skeletons | Experimental standalone import |
+| Native weapon models | Experimental standalone import, including static meshes linked to a bone |
 | Native animation Actions | Experimental variant-5 import |
 | Native materials | Structural assignment plus bounded single- and two-layer previews |
 | Runtime decals | Policies preserved; projected geometry not reconstructed |
@@ -115,7 +122,7 @@ Its coordinate convention is right-handed, Z-up, -Y-forward, in meters.
 
 ## Requirements
 
-- Blender **5.2.x**
+- Blender **5.2 or later** (tested with 5.2.2 and 5.3.0)
 - Python for the standalone inspection tools
 - An authorized Killzone disc image or extracted native containers for native
   asset workflows
@@ -126,7 +133,7 @@ generated packages, and probe output are excluded by
 
 ## Install in Blender
 
-The current add-on version is **0.15.0**.
+The current add-on version is **0.16.0**.
 
 Build the extension package from the repository root:
 

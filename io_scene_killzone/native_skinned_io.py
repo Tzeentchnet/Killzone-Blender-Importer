@@ -15,6 +15,8 @@ from .core.native_skinned_model import (
     load_native_skinned_model,
 )
 from .native_level_io import (
+    _build_resource_mesh,
+    _object_matrix,
     NativeMaterialPreviewOptions,
     create_native_materials,
     enable_bounded_native_material_previews,
@@ -333,7 +335,7 @@ def import_native_skinned_model_data(
     root_collection["killzone_bone_count"] = model.skeleton.bone_count
     root_collection["killzone_mesh_part_count"] = len(
         model.selected_leaf_keys
-    )
+    ) + sum(len(part.leaves) for part in model.linked_parts)
     root_collection["killzone_packet_count"] = model.packet_count
     root_collection["killzone_triangle_count"] = model.triangle_count
     root_collection["killzone_vertex_count"] = model.vertex_count
@@ -405,6 +407,53 @@ def import_native_skinned_model_data(
         modifier.object = armature_object
         modifier.use_vertex_groups = True
         mesh_objects.append(obj)
+
+    for part in model.linked_parts:
+        # The link's row-vector local matrix places the static mesh in its
+        # bone's space; one full-weight group then keeps it rigid, exactly
+        # like the regular skinned parts.
+        rest = rest_matrices[part.bone_index]
+        placement = rest @ _object_matrix(part.local_matrix)
+        # Retail world Skeletons store gun_bone with a 1/20 inverse-bind
+        # scale, but live bone matrices are unit scale. Start from that unit
+        # scale so an unanimated weapon has the size its Actions give it.
+        rest_scale = rest.to_scale()
+        pose_bone = armature_object.pose.bones[bone_names[part.bone_index]]
+        pose_bone.scale = tuple(1.0 / value for value in rest_scale)
+        for leaf in part.leaves:
+            mesh, corrections = _build_resource_mesh(
+                leaf,
+                materials_by_token,
+                fallback_material,
+                transform=placement,
+            )
+            winding_corrections += corrections
+            part_index = len(mesh_objects)
+            obj = bpy.data.objects.new(
+                f"Part {part_index:02d} 0x{leaf.object_id:08X}",
+                mesh,
+            )
+            mesh_collection.objects.link(obj)
+            obj["killzone_part_index"] = part_index
+            obj["killzone_resource_token"] = f"0x{leaf.object_id:08X}"
+            obj["killzone_skeleton_token"] = (
+                f"0x{model.skeleton.object_id:08X}"
+            )
+            obj["killzone_linked_static_token"] = f"0x{part.object_id:08X}"
+            obj["killzone_linked_bone"] = part.bone_name
+            obj["killzone_linked_local_matrix_f32"] = list(part.local_matrix)
+            obj["killzone_linked_bone_rest_scale"] = list(rest_scale)
+            obj["killzone_vertex_count"] = len(mesh.vertices)
+            obj["killzone_triangle_count"] = len(mesh.polygons)
+            group = obj.vertex_groups.new(name=bone_names[part.bone_index])
+            group.add(range(len(mesh.vertices)), 1.0, "REPLACE")
+            modifier = obj.modifiers.new(
+                name="Killzone Armature",
+                type="ARMATURE",
+            )
+            modifier.object = armature_object
+            modifier.use_vertex_groups = True
+            mesh_objects.append(obj)
 
     options = material_options or NativeMaterialPreviewOptions()
     preview_counts = enable_bounded_native_material_previews(

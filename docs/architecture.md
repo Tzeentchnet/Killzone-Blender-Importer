@@ -3,7 +3,7 @@
 [Back to the project overview](../README.md)
 
 This document describes the implemented architecture of Killzone Asset Tools
-version 0.15.0.
+version 0.16.0.
 
 Format layouts, corpus measurements, decoding equations, and detailed runtime
 evidence belong in the [technical reference](./technical-reference.md). This
@@ -51,7 +51,7 @@ assumptions have been removed:
 | Assets would be loose files or use an unknown PAK/BIG archive | The disc uses `FILES.DAT` plus `FILES01-04.DAT`; catalog paths are virtual records inside those containers. |
 | A separate C++ or Rust dumper was required before Blender integration | The pure-Python core reads authorized ISOs and DAT directories directly with bounded random access. |
 | A generated interchange bundle would be the primary native workflow | Native read-only import is direct. The project-owned bundle remains separate and its UI is currently hidden. |
-| Blender 3.6 LTS was the target | The supported target is Blender 5.2.x; the extension manifest allows versions below 5.3. |
+| Blender 3.6 LTS was the target | The minimum is Blender 5.2. The extension manifest sets no maximum version; 5.2.2 and 5.3.0 are tested. |
 | Native import and export would be developed together | Native parsing is read-only. Native encoding remains blocked by explicit evidence gates. |
 | Recomp asset overrides and mod packages were part of the add-on architecture | Recomp integration is outside the current product boundary. Runtime evidence may inform parsers without creating an injection pipeline. |
 | Static levels could be reconstructed from `StaticMeshInstance` records alone | The verified graph also has collision-backed visual occurrences and hundreds of identity-placed direct roots. All three paths are required. |
@@ -120,6 +120,8 @@ This separation keeps format tests runnable under ordinary Python.
 Imported datablocks retain source paths, object tokens, directory identities,
 hashes, format names, counts, and policy decisions as custom properties.
 Packed images and fake-user Actions survive saving and reopening a `.blend`.
+An image that no material node samples gets a fake user, and importing the
+same asset again must not clear it.
 
 ## 4. System context
 
@@ -222,7 +224,8 @@ The cache stores:
 - container sizes;
 - naturally ordered map entries and display labels;
 - standalone texture entries;
-- uniquely selectable static and skinned model roots;
+- uniquely selectable static and skinned model roots, with weapon names where
+  a `WeaponModelSetResource` supplies one;
 - animation-bank paths, clip counts, and lightweight clip identities,
   durations, and playback modes;
 - explicit issues for unsupported candidates.
@@ -231,20 +234,21 @@ The cache is serialized as versioned JSON in `AddonPreferences`. It is reused
 across Blender files. Changing the configured source path invalidates the
 active cache until the user rescans.
 
-The validated NTSC-U scan used for version 0.13.1 produces:
+The validated NTSC-U scan produces:
 
 | Cached category | Count |
 |---|---:|
 | Maps | 47 |
 | Standalone textures | 19 |
-| Static model roots | 8 |
-| Skinned model roots | 108 |
-| Total model roots | 116 |
+| Static model roots | 91 |
+| Skinned model roots | 161 |
+| Total model roots | 252 |
 | Animation banks | 352 |
-| Unsupported model-graph issues | 2 |
+| Unsupported model-graph issues | 0 |
 
-Both issues are ambiguous graph identities in `allweapons.default.core`. They
-are reported rather than guessed. Its valid animation bank remains available.
+Of these roots, 136 come from `allweapons.default.core`, which repeats six
+mesh tokens. Copies are collapsed only when their object and CoreStream bytes
+match; a conflicting copy is still reported as an issue.
 
 Counts are corpus-dependent and are not hard-coded admission requirements.
 
@@ -267,7 +271,9 @@ model by:
 - section offset;
 - object index.
 
-Duplicate root tokens are not selectable. Different appearance roots from the
+Root tokens that remain duplicated after identical copies are collapsed are
+not selectable. Skinned roots that reach a `SkinnedBlendShapeResource` are not
+listed. Different appearance roots from the
 same character Core remain separate entries until stronger naming evidence is
 available.
 
@@ -635,10 +641,10 @@ models with no model-Core clips show a bounded hint to try
 heuristic.
 
 The scan is manual because it reads and validates hundreds of Core headers and
-selected object directories. Cache schema 2 also records lightweight clip
-metadata so model and bank selection can rebuild the checklist without
-decoding animation payloads. The resulting cache avoids repeating that work
-for every Blender file. Upgrading from schema 1 requires one rescan.
+selected object directories. Cache schema 3 records weapon models and
+lightweight clip metadata so model and bank selection can rebuild the checklist
+without decoding animation payloads. The resulting cache avoids repeating that work
+for every Blender file. Upgrading from an earlier schema requires one rescan.
 
 Bundle import/export operators are hidden until that workflow is ready for
 normal users.
@@ -703,7 +709,7 @@ The `tests/test_*.py` suite covers:
 - decal policies;
 - cache serialization, map labels, and ordering.
 
-At version 0.15.0 the suite contains 90 passing tests.
+At version 0.16.0 the suite contains 101 passing tests.
 
 ### 15.2 Blender smoke test
 
@@ -761,6 +767,7 @@ io_scene_killzone/
     |-- native_static_model.py
     |-- native_level_material.py
     |-- native_texture.py
+    |-- native_weapon_set.py
     |-- native_skeleton.py
     |-- native_skinned_geometry.py
     |-- native_skinned_model.py

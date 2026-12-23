@@ -8,7 +8,7 @@ runtime evidence, importer policies, diagnostic commands, and unresolved
 boundaries behind Killzone Asset Tools. Commands are shown relative to the
 repository root.
 
-The project targets **Blender 5.2.x** and keeps Blender-facing code separate
+The project targets **Blender 5.2 or later** and keeps Blender-facing code separate
 from game-format parsers.
 
 ## Implementation coverage
@@ -703,7 +703,7 @@ material continuations, while RGB/alpha behavior remains material-dependent.
 The Blender add-on discovers uniquely selectable static and skinned graph
 roots during the cached asset scan. In **KZ Tools > Import Model**, a skinned
 root imports its selected LOD0 leaves, source-order Skeleton, rigid vertex
-groups, native Materials, and packed images. Cache schema 2 records each
+groups, native Materials, and packed images. Cache schema 3 records each
 bank's lightweight clip identity and duration, allowing a multi-select clip
 list without decoding payloads during UI changes. Model-Core clips and, when a
 shared bank is chosen, that bank's clips are selected by default, with
@@ -722,6 +722,18 @@ fallback for optimized Blender-writing failures. Decode and decomposition
 failures do not fall back. Writer selection, fallback policy, and the
 decomposition tolerance are persistent add-on preferences; the tolerance
 defaults to `0.05`.
+
+A `LinkedStaticMeshResource` attaches a static mesh to one named Skeleton
+bone; the third-person weapons in `allweapons.default.core` use it. The
+importer builds that mesh at the bone's rest transform and gives it a
+full-weight vertex group and an Armature modifier, so Actions move it with the
+bone. Retail `gun_bone` records have an inverse-bind scale of 0.05, which would
+show the unanimated weapon 20 times too large. The importer cancels this by
+setting the starting scale of the pose bone. Mesh data keeps the serialized
+rest scale, which is recorded in `killzone_linked_bone_rest_scale`.
+
+That Core also stores six mesh tokens more than once. Copies are treated as one
+resource only when their object bytes and CoreStream bytes are identical.
 
 Standalone static roots use the same Multi expansion, LOD0 selection, packet
 decoder, material construction, and packed-image path without creating an
@@ -754,7 +766,7 @@ The report rejects unweighted vertices, multiple assignments, non-unit
 weights, out-of-range selectors, triangle-count mismatches, unpacked selected
 images, or a controlled bone rotation that fails to move its assigned
 vertices independently. Material previews remain bounded diagnostics.
-Blend shapes, `LinkedStaticMeshResource`, and placement of level
+Blend shapes and placement of level
 `SimpleAnimatingSkinnedMeshInstance` records are not yet connected.
 
 To bind a clip from the same Core or a shared animation bank to the selected

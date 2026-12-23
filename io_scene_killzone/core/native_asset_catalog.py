@@ -13,7 +13,9 @@ from typing import Any, Mapping
 from .archive_source import KillzoneArchiveSource
 from .core_format import core_header_prefix_size, parse_core_header
 from .errors import CoreFormatError
+from .killzone_dat import CatalogEntry
 from .native_level import (
+    collapse_equivalent_mesh_resources,
     expand_native_static_resource,
     native_static_resource_roots,
     parse_native_core_sections,
@@ -22,9 +24,13 @@ from .native_level import (
 from .native_animation_resource import discover_native_animation_clips
 from .native_skinned_model import discover_native_skinned_model_roots
 from .native_texture import parse_native_texture
+from .native_weapon_set import (
+    NativeWeaponModelSet,
+    discover_native_weapon_model_sets,
+)
 
 
-NATIVE_ASSET_CACHE_VERSION = 2
+NATIVE_ASSET_CACHE_VERSION = 3
 
 _CAMPAIGN_NAMES = {
     1: "Helghast Assault",
@@ -373,12 +379,32 @@ def _model_display_name(
     root_token: int,
     *,
     include_token: bool,
+    weapon_name: str | None = None,
 ) -> str:
     kind_label = "Skinned" if kind == "skinned" else "Static"
     suffix = (
         f", 0x{root_token:08X}" if include_token else ""
     )
-    return f"{_model_base_name(path)} ({kind_label}{suffix})"
+    base_name = weapon_name or _model_base_name(path)
+    return f"{base_name} ({kind_label}{suffix})"
+
+
+def _weapon_names_by_token(
+    model_sets: tuple[NativeWeaponModelSet, ...],
+) -> dict[int, str]:
+    """Label each weapon model; sets sharing one model share the label."""
+
+    names: dict[int, list[str]] = {}
+    for model_set in model_sets:
+        view = "1st Person" if model_set.first_person else "World"
+        label = f"{model_set.name} {view}"
+        labels = names.setdefault(model_set.model_token, [])
+        if label not in labels:
+            labels.append(label)
+    return {
+        token: "Weapon " + " / ".join(labels)
+        for token, labels in names.items()
+    }
 
 
 def _animation_bank_display_name(path: str, clip_count: int) -> str:
@@ -502,7 +528,7 @@ def scan_native_asset_catalog(
 
             try:
                 core_data = source.read_entry_range(entry, 0, entry.size)
-                _, sections = parse_native_core_sections(
+                core_header, sections = parse_native_core_sections(
                     core_data,
                     stream_entry.size,
                 )
@@ -544,11 +570,20 @@ def scan_native_asset_catalog(
                     )
                 )
 
+            def read_stream(
+                offset: int,
+                size: int,
+                stream_entry: CatalogEntry = stream_entry,
+            ) -> bytes:
+                return source.read_entry_range(stream_entry, offset, size)
+
             pending_models: list[
                 tuple[str, int, int, int]
             ] = []
             try:
-                static_resources = parse_native_static_resources(objects)
+                static_resources = parse_native_static_resources(
+                    collapse_equivalent_mesh_resources(objects, read_stream)
+                )
                 static_roots = native_static_resource_roots(
                     static_resources
                 )
@@ -581,7 +616,8 @@ def scan_native_asset_catalog(
 
             try:
                 skinned_roots = discover_native_skinned_model_roots(
-                    sections
+                    sections,
+                    read_stream=read_stream,
                 )
             except CoreFormatError as exc:
                 issues.append(
@@ -601,6 +637,17 @@ def scan_native_asset_catalog(
                     )
                 )
 
+            weapon_names = _weapon_names_by_token(
+                discover_native_weapon_model_sets(core_data, core_header)
+            )
+            # A linked weapon's static mesh is also a selectable static root.
+            for root in skinned_roots:
+                if root.object_id in weapon_names:
+                    for token in root.linked_static_tokens:
+                        weapon_names.setdefault(
+                            token,
+                            weapon_names[root.object_id] + " Mesh",
+                        )
             root_kind_counts = Counter(
                 kind for kind, _, _, _ in pending_models
             )
@@ -614,6 +661,7 @@ def scan_native_asset_catalog(
                             kind,
                             token,
                             include_token=root_kind_counts[kind] > 1,
+                            weapon_name=weapon_names.get(token),
                         ),
                         kind=kind,
                         root_token=token,
