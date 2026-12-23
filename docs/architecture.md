@@ -23,8 +23,10 @@ The implemented product supports:
   banks;
 - default-LOD static map import;
 - standalone static-model import;
-- standalone skinned-model, Skeleton, and rigid-weight import;
+- standalone skinned-model, Skeleton, and rigid-weight import, including
+  static meshes linked to a bone;
 - compatible native animation baking to Blender Actions;
+- standalone texture import as packed Images;
 - exact decoding of the proven native texture families;
 - structural native Material nodes and bounded visible previews;
 - a project-owned asset bundle format for controlled interchange tests.
@@ -152,7 +154,8 @@ Authorized ISO or extracted DAT directory
  packed Images, Empties, and slotted Actions
 ```
 
-Companion command-line tools use the same pure core and bypass Blender.
+Most companion command-line tools use the same pure core without Blender. The
+two preview tools run inside Blender and also use the adapters.
 
 ## 5. Dependency direction
 
@@ -164,8 +167,14 @@ operators.py
     |          +--> core/*
     |
     +--> core/native_asset_catalog.py
+    +--> core/native_animation_resource.py
 
-tools/*
+tools/kz_level_preview.py, tools/kz_skinned_preview.py
+    |
+    +--> native_*_io.py
+    +--> core/*
+
+other tools/*
     |
     +--> core/*
 
@@ -273,9 +282,14 @@ model by:
 
 Root tokens that remain duplicated after identical copies are collapsed are
 not selectable. Skinned roots that reach a `SkinnedBlendShapeResource` are not
-listed. Different appearance roots from the
-same character Core remain separate entries until stronger naming evidence is
-available.
+listed.
+
+[`native_weapon_set.py`](../io_scene_killzone/core/native_weapon_set.py) reads
+weapon names from `WeaponModelSetResource` records. The names only label
+entries, so an unrecognized record is skipped instead of failing the scan.
+
+Different appearance roots from the same character Core remain separate entries
+until stronger naming evidence is available.
 
 ## 8. Generic Core framing
 
@@ -368,6 +382,10 @@ handles embedded variant-5 texture definitions, including:
 - animated texture references;
 - normal and complement palette candidates.
 
+Texture structure is always validated, but only textures used by the selected
+Materials are decoded to pixels. The complement bank is decoded only for layers
+whose palette policy can select it.
+
 The full corpus has 13,891 physical variant-5 texture definitions. The 47
 levels contain 12,566 logical texture tokens.
 
@@ -398,10 +416,11 @@ decodes regular skinned DMA/VIF packets and selector-to-bone assignments.
 
 [`native_skinned_model.py`](../io_scene_killzone/core/native_skinned_model.py)
 discovers graph roots, expands Multi nodes, selects LOD0, resolves one
-Skeleton, and selects the required materials and textures.
+Skeleton, and selects the required materials and textures. It also resolves
+each `LinkedStaticMeshResource` to its static leaves and one named bone.
 
 The importer currently creates one source-order bone influence at weight 1.0
-per target. Blend shapes and linked static resources are not connected.
+per target. Blend shapes are not connected.
 
 The standalone importer interprets serialized temporary transforms as
 row-vector global inverse-bind matrices, transposes them for Blender, and
@@ -471,6 +490,8 @@ policy as map geometry.
 - a source-order Armature;
 - LOD0 mesh parts;
 - one vertex group assignment per target;
+- linked static meshes, built at their bone's rest transform with one
+  full-weight vertex group;
 - Armature modifiers;
 - selected native Materials and packed images;
 - source and validation metadata.
@@ -522,9 +543,9 @@ opt-in API policy.
 ### 10.5 Standalone texture import
 
 [`native_texture_io.py`](../io_scene_killzone/native_texture_io.py) creates a
-persistent packed Blender Image with source and decoded hashes. The dedicated
-sidebar selector is not exposed; map and model imports create their referenced
-images automatically.
+persistent packed Blender Image with source and decoded hashes. The
+**Import Texture** panel lists the cached variant-1 textures. Map and model
+imports create their referenced images automatically.
 
 ### 10.6 Project-owned bundle adapter
 
@@ -538,8 +559,9 @@ The bundle path can:
 - write edited project-owned `.kzm` data;
 - retain unknown interchange chunks.
 
-It cannot encode edited native Killzone data. Bundle operators are currently
-not registered in the UI.
+It cannot encode edited native Killzone data. No bundle operators are currently
+registered; the functions are available from Python. See
+[Killzone Asset Bundle format](./bundle-format.md).
 
 ## 11. Material preview architecture
 
@@ -561,20 +583,33 @@ The current policies are:
   both native passes and their unresolved framebuffer behavior;
 - `diagnostic-color-layerN`: structurally selected decoded provider color;
 - `diagnostic-v4-8-color-layerN`: decoded provider color modulated by
-  serialized Native V4-8 outside exact depth/blend admission.
+  serialized Native V4-8 outside exact depth/blend admission;
+- `layer0-write-plus-layerbumpdot3`: opt-in artist approximation that applies a
+  `LAYERBUMPDOT3` scalar layer to an admitted `WRITE` base;
+- `artist-fallback-layerN`: opt-in decoded color for Materials that no other
+  policy admits.
 
 General unsupported multi-layer composition remains disconnected.
+
+Connected previews replace the diagnostic Principled surface with an unlit
+Emission shader at strength 1.0, mixed with a Transparent shader when alpha is
+used. Map and model imports switch the scene to the Standard view transform by
+default so that these colors are not tone-mapped.
 
 ### 11.2 V4-8 modulation
 
 For admitted source-color paths, the preview uses:
 
 ```text
-RGB   = texture.rgb * vertex.rgb * (255 / 128)
+RGB   = min(texture.rgb * vertex.rgb * (255 / 128), 1.0)
 alpha = clamp(texture.a * vertex.a * (255 / 128))
 ```
 
-This reflects the measured convention that source value 128 represents 1.0.
+This reflects the measured convention that source value 128 represents 1.0. RGB
+is a product of display-encoded values, as on the GS. Blender works in linear
+light, so the node graph raises the vertex factor to the power 2.2 before the
+multiplication. Alpha is not gamma-encoded and stays linear. See
+[Orientation, texel centers, and color space](./material_shader_research.md#45-orientation-texel-centers-and-color-space).
 
 HQ Grounds Material `0x0055A49C` demonstrates why provider and final color
 must remain separate. Texture `0x0055A886` is uniformly opaque white, while
@@ -600,9 +635,10 @@ previewRGB = layer0RGB * sourceAlphaByte / 128
 ```
 
 The detail layer is a scalar mask, not a normal map. The Blender graph keeps
-factors above one so the native brightening range remains visible. It cannot
-reproduce framebuffer content that existed before layer 0, nor exact GS byte
-quantization, final channel saturation, or the complete native lighting term.
+factors above one so the native brightening range remains visible, evaluates
+the product in display-gamma space, and saturates the result at 1.0. It cannot
+reproduce framebuffer content that existed before layer 0, exact GS byte
+quantization, or the complete native lighting term.
 Lighting mode 1 applies the serialized V4-8 RGB modulation to the base
 preview. Materials with a different V4-8 alpha range, different state,
 generated coordinates, optional transforms, or extra layers are not admitted.
@@ -624,12 +660,15 @@ Preview metadata must state these limits.
 ## 12. Blender UI and preferences
 
 [`operators.py`](../io_scene_killzone/operators.py) owns registration,
-preferences, dynamic cached selectors, operators, and the **KZ Tools** panel.
+preferences, dynamic cached selectors, operators, and the **KZ Tools** sidebar.
 
-The UI has two import sections:
+The sidebar has a parent panel with four collapsible sub-panels, shown once a
+valid cache exists:
 
+- **Material Preview** — view transform and opt-in artist modes for all imports
 - **Import Map** — full static render graph plus authored prop placements
 - **Import Model** — standalone definition/model preview without map placement
+- **Import Texture** — standalone variant-1 textures; closed by default
 
 ISO or DAT selection and animation writer settings are intentionally located
 in add-on preferences rather than per scene.
@@ -646,6 +685,10 @@ lightweight clip metadata so model and bank selection can rebuild the checklist
 without decoding animation payloads. The resulting cache avoids repeating that work
 for every Blender file. Upgrading from an earlier schema requires one rescan.
 
+The scan reports progress through the mouse cursor. **Show Skipped Candidates**
+lists the recorded issues. A digest stored beside the cache lets panels reuse
+the parsed catalog without copying the JSON on every redraw.
+
 Bundle import/export operators are hidden until that workflow is ready for
 normal users.
 
@@ -656,6 +699,7 @@ Expected native-data failures derive from `KZAssetError`.
 Rules:
 
 - archive-integrity failures cancel the operation;
+- a failed or cancelled import removes every datablock it created;
 - changed archive sources invalidate cached selections;
 - stale cache indices require a rescan;
 - unsupported candidate graphs become explicit cache issues;
@@ -673,12 +717,14 @@ Important custom properties include:
 - texture format and decode status;
 - material preview mode and shader status;
 - Skeleton and root tokens;
-- animation residual and unmatched track data.
+- animation residual and unmatched track data;
+- per-phase map import timings.
 
 ## 14. Companion tools
 
 The scripts under [`tools/`](../tools/) exercise the same core without
-requiring the sidebar workflow.
+requiring the sidebar workflow. [Companion tools](./companion-tools.md)
+documents their options and output.
 
 | Tool | Role |
 |---|---|
@@ -699,7 +745,8 @@ with the repository.
 
 The `tests/test_*.py` suite covers:
 
-- ISO and DAT bounds;
+- ISO and DAT bounds, and archive stream reuse;
+- project-owned mesh and bundle validation;
 - catalog validation;
 - Core framing;
 - static packet families and graph expansion;
@@ -707,6 +754,7 @@ The `tests/test_*.py` suite covers:
 - Skeleton and skinned packet decoding;
 - packed animation codecs and sampling;
 - decal policies;
+- repeated mesh resources, linked static weapons, and weapon names;
 - cache serialization, map labels, and ordering.
 
 At version 0.16.0 the suite contains 101 passing tests.
@@ -725,14 +773,21 @@ behavior, including:
 - map collection and instance structure;
 - geometry-only map policy;
 - static model import;
-- Armature, weights, and deformation;
+- Armature, weights, and deformation, including linked static weapons;
+- image reuse on repeated imports and removal of datablocks after a failed
+  import;
+- exact Native V4-8 color storage;
 - legacy and optimized Action baking, selected-clip batching, constant-channel
   reduction, automatic fallback, and repeat policy;
 - exact, bounded, and diagnostic material preview graphs, including the
-  HQ Grounds layer multiplier and MASKEDWRITE foliage cutout;
+  HQ Grounds layer multiplier, MASKEDWRITE foliage cutout, and artist modes;
+- panel and operator registration, cached selectors, and texture import;
 - add-on-preference animation settings and the shared-bank character hint.
 
 Fixtures are generated procedurally and contain no game data.
+
+GitHub Actions runs a pyflakes-level lint, the pure-Python tests, and this smoke
+test with the `bpy` 5.2.0 wheel on every push and pull request.
 
 ### 15.3 Authorized corpus validation
 
@@ -757,6 +812,9 @@ io_scene_killzone/
 |-- native_blender_data.py
 |-- scene_io.py
 `-- core/
+    |-- errors.py
+    |-- bundle.py
+    |-- mesh_format.py
     |-- archive_source.py
     |-- iso9660.py
     |-- killzone_dat.py
@@ -764,6 +822,7 @@ io_scene_killzone/
     |-- native_asset_catalog.py
     |-- native_level.py
     |-- native_static_geometry.py
+    |-- native_static_mesh.py
     |-- native_static_model.py
     |-- native_level_material.py
     |-- native_texture.py
@@ -778,8 +837,14 @@ io_scene_killzone/
 tools/
 tests/
 docs/
+|-- usage.md
+|-- companion-tools.md
+|-- bundle-format.md
 |-- architecture.md
-`-- technical-reference.md
+|-- technical-reference.md
+|-- map_prop_instancing_research.md
+|-- material_shader_research.md
+`-- images/
 ```
 
 ## 17. Architectural decisions
@@ -808,8 +873,7 @@ Work is prioritized by evidence gates rather than calendar phases.
 ### 18.1 Discovery and workflow
 
 - add search and filtering for large model and animation-clip lists;
-- derive stronger appearance names when serialized naming evidence is found;
-- add scan progress and cache diagnostics without weakening parser strictness.
+- derive stronger appearance names when serialized naming evidence is found.
 
 ### 18.2 Materials
 
@@ -831,7 +895,7 @@ Work is prioritized by evidence gates rather than calendar phases.
 
 ### 18.4 Skinned models and animations
 
-- connect supported linked-static and blend-shape resources;
+- connect blend-shape resources;
 - strengthen inverse-bind/rest-pose evidence;
 - improve per-clip compatibility explanations and shared-bank discovery;
 - expand real-corpus acceptance tests for affine residual policies.
@@ -854,7 +918,10 @@ Until then, native source data remains authoritative and immutable.
 ## 19. References
 
 - [Project overview](../README.md)
+- [Usage guide](./usage.md)
 - [Technical reference](./technical-reference.md)
+- [Companion tools](./companion-tools.md)
+- [Killzone Asset Bundle format](./bundle-format.md)
 - [Map prop instancing research](./map_prop_instancing_research.md)
 - [Material and shader research](./material_shader_research.md)
 - [Blender extension manifest](../io_scene_killzone/blender_manifest.toml)

@@ -7,21 +7,25 @@ safe.
 
 Research snapshot:
 
-- `D:\Github\Killzone_Blender` at
+- this repository at
   `3005cb6c262f27c1310191dfe4362d03879de9a4` (`v0.13.0`), including the
   pre-existing working-tree state on 2026-10-23;
-- `D:\Github\KillzoneRecomp-Extended` at
+- `KillzoneRecomp-Extended` at
   `437e86b55aeaed14b05142cf35758c0e44b3faab`;
 - the authorized NTSC-U retail corpus described by
-  `D:\Github\KillzoneRecomp-Extended\docs\assetforms.md`;
+  `KillzoneRecomp-Extended\docs\assetforms.md`;
 - Blender 5.2.2 LTS for in-memory importer checks.
 
 No importer code was changed for this investigation.
 
+Paths that begin with `KillzoneRecomp-Extended` refer to a separate checkout.
+Files under `probe-output` are local evidence that may contain game-derived
+data; they are not part of this repository.
+
 ## Current implementation status
 
-The findings in this research snapshot are implemented in Killzone Asset
-Tools 0.13.1. Map import now emits direct-world roots and every authored
+The findings in this research snapshot have been implemented since Killzone
+Asset Tools 0.13.1 and still apply in 0.16.0. Map import emits direct-world roots and every authored
 `StaticMeshInstance` and `CollisionMeshInstance` visual occurrence, applies
 each serialized row-vector matrix once at the Blender boundary, and reuses
 immutable mesh datablocks without collapsing occurrence objects. Collision
@@ -47,11 +51,11 @@ a `General.MeshResource` reference to the static visual graph, plus a
 row-vector affine matrix. Across all 47 retail maps, 11,970 such records have
 finite affine matrices and uniquely resolve both references. The importer now:
 
-- expand and place every non-null `StaticMeshInstance` visual reference;
-- expand and place every `CollisionMeshInstance.General.MeshResource`
+- expands and places every non-null `StaticMeshInstance` visual reference;
+- expands and places every `CollisionMeshInstance.General.MeshResource`
   reference;
-- exclude targets of both classes from the implicit direct-world roots; and
-- preserve the collision resource identity as metadata without claiming that
+- excludes targets of both classes from the implicit direct-world roots; and
+- preserves the collision resource identity as metadata without claiming that
   collision geometry itself has been reconstructed.
 
 This is the root cause for the reported HQ Grounds definitions
@@ -90,7 +94,7 @@ the **standalone static-model/definition path**:
 
 That behavior is correct for a definition preview but is not a map placement
 import. The existing diagnostic
-`D:\Github\Killzone_Blender\probe-output\static-prop-sdplatform-hakha-060e4faa-diagnostics.json`
+`probe-output\static-prop-sdplatform-hakha-060e4faa-diagnostics.json`
 already records `level_occurrences: 18`; its associated `.blend` is a material
 and geometry diagnostic, not a complete level-placement fixture.
 
@@ -116,7 +120,7 @@ objects will incorrectly report one.
 
 This exactly explains the focused artifact.
 
-`D:\Github\Killzone_Blender\io_scene_killzone\core\native_static_model.py`:
+`io_scene_killzone\core\native_static_model.py`:
 
 1. `parse_native_static_model()` selects one resource graph root.
 2. It calls `build_static_model_render_plan()` in
@@ -124,7 +128,7 @@ This exactly explains the focused artifact.
 3. That plan emits selected LOD0 leaves as `path="direct"` with the identity
    matrix and sets `instance_occurrences=()`.
 
-`D:\Github\Killzone_Blender\io_scene_killzone\native_static_io.py` then creates
+`io_scene_killzone\native_static_io.py` then creates
 one object per selected leaf. For `0x060E4FAA`, the measured plan is one leaf,
 eight packets, 224 triangles, one identity occurrence, and zero instance
 occurrences.
@@ -192,7 +196,7 @@ assert tuple(src.transposed().translation) == (10.0, 20.0, 30.0)
 ```
 
 If **Import Map** still yields one origin object, verify the active add-on is
-`0.13.1`, verify that `KZ_OT_import_map` ran, and inspect the source-matrix
+0.13.1 or later, verify that `KZ_OT_import_map` ran, and inspect the source-matrix
 custom properties before changing parsing.
 
 ### 4. Object origin was mistaken for geometry location — verified
@@ -253,18 +257,18 @@ Important implementation locations are:
 
 | Path | Symbol | Responsibility |
 |---|---|---|
-| `D:\Github\Killzone_Blender\io_scene_killzone\operators.py` | `KZ_OT_import_map` | Select the map workflow, not model preview |
-| `...\core\core_format.py` | `parse_core_header` | Core magic, variant, string table, padding |
-| `...\core\native_level.py` | `parse_native_core_sections` | Expanded/compact/BoneMap section discovery |
+| `io_scene_killzone\operators.py` | `KZ_OT_import_map` | Select the map workflow, not model preview |
+| `io_scene_killzone\core\core_format.py` | `parse_core_header` | Core magic, variant, string table, padding |
+| `io_scene_killzone\core\native_level.py` | `parse_native_core_sections` | Expanded/compact/BoneMap section discovery |
 | same | `parse_native_static_resources` | Regular/Multi/LOD definition graph |
 | same | `parse_native_level_instances` | Static and simple-skinned occurrence records |
 | same | `build_static_render_plan` | Direct roots plus every explicit occurrence |
-| `...\core\native_static_geometry.py` | `parse_regular_static_resource` | Resource stream ownership, chunks, packets, vertex decode |
-| `...\native_level_io.py` | `_object_matrix` | Row-vector to Blender-column conversion |
+| `io_scene_killzone\core\native_static_geometry.py` | `parse_regular_static_resource` | Resource stream ownership, chunks, packets, vertex decode |
+| `io_scene_killzone\native_level_io.py` | `_object_matrix` | Row-vector to Blender-column conversion |
 | same | `_build_resource_mesh` | One leaf mesh with per-face material binding |
 | same | `import_native_level_data` | Collections, objects, shared meshes, owner/child transforms |
-| `...\core\native_static_model.py` | `parse_native_static_model` | Definition-only model preview |
-| `...\native_static_io.py` | `import_native_static_model_data` | Identity-placed standalone definition |
+| `io_scene_killzone\core\native_static_model.py` | `parse_native_static_model` | Definition-only model preview |
+| `io_scene_killzone\native_static_io.py` | `import_native_static_model_data` | Identity-placed standalone definition |
 
 ## Container, section, and stream hierarchy
 
@@ -500,6 +504,27 @@ All 21,762 retail static records are exactly `0x60` bytes:
 
 Observed footer values are `0x00000001`, `0x00010001`, `0x00020001`, and
 `0x00030001`; their meaning is unknown.
+
+### `CollisionMeshInstance`
+
+All 11,970 retail collision-mesh records are exactly `0x70` bytes:
+
+| Blob offset | Type | Meaning |
+|---:|---|---|
+| `0x00` | `u32` | Core string index for name |
+| `0x04` | `u32` | Collision group |
+| `0x08` | `u32` | Parent token; must be null |
+| `0x0C` | `u32` | Collision resource token; must not be null |
+| `0x10` | `u8` | Collision enabled flag (`0` or `1`) |
+| `0x11` | `u8` | Name-is-identifier flag (`0` or `1`) |
+| `0x12` | `u8[2]` | Zero |
+| `0x14` | `f32[16]` | Row-major, row-vector affine placement |
+| `0x54` | `u32` | Visual static resource token (`General.MeshResource`); must not be null |
+| `0x58` | `u32[2]` | Zero |
+| `0x60` | `u32` | Opaque footer |
+| `0x64` | `u8[0x0C]` | Zero trailer |
+
+The matrix begins at `+0x14` here, not at `+0x0C` as in the other two types.
 
 ### `SimpleAnimatingSkinnedMeshInstance`
 
@@ -782,8 +807,9 @@ The same input intentionally produces different plans depending on API:
 - Variant-5 level containment, Core/CoreStream framing, expanded and compact
   section formulas, prefixes, object zero words, and observed alignment.
 - Fixed instance blob sizes and field offsets.
-- All retail instance matrices are finite row-vector affine matrices beginning
-  at `+0x0C`.
+- All retail instance matrices are finite row-vector affine matrices. They begin
+  at `+0x0C` in static and simple-skinned records and at `+0x14` in
+  collision-mesh records.
 - Static resource, default-animation, and proximity-parent type relationships
   stated above.
 - Static parent nullness, zero trailers, blend-shape nullness, and observed
@@ -822,7 +848,7 @@ The same input intentionally produces different plans depending on API:
 
 ## Implementation contract and remaining work
 
-The current v0.13.1 static **map** path follows the complete direct, static,
+The static **map** path, as of 0.13.1 and later, follows the complete direct, static,
 and collision-backed visual model. P0-P4 below are implemented regression
 contracts rather than pending work. P5 remains evidence-gated future work.
 
@@ -917,23 +943,22 @@ owners, and one mesh datablock.
 | Null resource | one owner Empty, no mesh child |
 | Cycle | recursion-stack validation rejects it |
 
-Existing targeted tests:
+Existing targeted tests, run from the repository root:
 
 ```powershell
-Set-Location 'D:\Github\Killzone_Blender'
 python -m unittest `
   tests.test_native_level.NativeStaticGraphTests `
   tests.test_native_level.NativeLevelInstanceTests
 ```
 
-On the research snapshot this ran five tests successfully.
+On the research snapshot this ran five tests successfully. At 0.16.0 it runs
+seven.
 
 Existing Blender smoke coverage validates matrix transpose, owner/child
 composition, duplicate names, shared mesh identity, direct-root distinction,
 null resources, and simple-skinned metadata:
 
 ```powershell
-Set-Location 'D:\Github\Killzone_Blender'
 & 'D:\Blender Foundation\Blender 5.2\blender.exe' `
   --background --factory-startup `
   --python '.\tests\blender_smoke.py'
@@ -1001,11 +1026,10 @@ center. Report the exact directory key and raw matrix instead.
 
 ## Reproducible focused diagnostics
 
-Set an authorized source locally, then inspect the definition/occurrence
-distinction without writing extracted game data:
+From the repository root, set an authorized source, then inspect the
+definition/occurrence distinction without writing extracted game data:
 
 ```powershell
-Set-Location 'D:\Github\Killzone_Blender'
 $env:KZ_SOURCE = '<authorized ISO or directory containing all DAT files>'
 @'
 import os
@@ -1079,6 +1103,9 @@ than only visible mesh datablocks:
 
 ```text
 killzone_static_prop_count
+killzone_static_instance_owner_count
+killzone_collision_mesh_prop_count
+killzone_collision_mesh_instance_owner_count
 killzone_animated_prop_count
 killzone_null_static_prop_count
 killzone_direct_root_count
@@ -1087,7 +1114,7 @@ killzone_unique_leaf_mesh_count
 
 ## Primary local evidence
 
-- `D:\Github\KillzoneRecomp-Extended\docs\assetforms.md`
+- `KillzoneRecomp-Extended\docs\assetforms.md`
   - sections 2.1-2.3: Core/CoreStream framing and variants;
   - sections 4.2-4.3: expanded directories, ownership, and references;
   - sections 4.8-4.9: static vertex decode and embedded resources;
@@ -1095,16 +1122,16 @@ killzone_unique_leaf_mesh_count
     Multi, and LOD;
   - sections 5.1-5.6: level set, compact directories, zones, and render graph;
   - section 10 Level validation gates.
-- `D:\Github\Killzone_Blender\io_scene_killzone\core\native_level.py`
+- `io_scene_killzone\core\native_level.py`
   - current strict parsers and render-plan construction.
-- `D:\Github\Killzone_Blender\io_scene_killzone\native_level_io.py`
+- `io_scene_killzone\native_level_io.py`
   - current Blender sharing and occurrence implementation.
-- `D:\Github\Killzone_Blender\probe-output\static-prop-sdplatform-hakha-060e4faa-diagnostics.json`
+- `probe-output\static-prop-sdplatform-hakha-060e4faa-diagnostics.json`
   - definition diagnostic explicitly recording 18 level occurrences.
-- `D:\Github\Killzone_Blender\probe-output\level4-street2-complete-static-diagnostics.json`
+- `probe-output\level4-street2-complete-static-diagnostics.json`
   and
-  `D:\Github\Killzone_Blender\probe-output\level10-mountainpass-complete-static-diagnostics.json`
+  `probe-output\level10-mountainpass-complete-static-diagnostics.json`
   - independent direct/instance occurrence and triangle counts.
-- `D:\Github\Killzone_Blender\tests\test_native_level.py` and
-  `D:\Github\Killzone_Blender\tests\blender_smoke.py`
+- `tests\test_native_level.py` and
+  `tests\blender_smoke.py`
   - graph, layout, matrix, sharing, and Blender object checks.

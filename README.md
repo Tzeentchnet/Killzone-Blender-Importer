@@ -76,12 +76,13 @@ known unknowns, see the
 
 ### KZ Tools workflow
 
-The sidebar provides cached selectors for maps and static or skinned models.
+The sidebar provides cached selectors for maps, static or skinned models, and
+standalone textures.
 
 <p align="center">
   <img
     src="docs/images/Addon_UI.png"
-    alt="Killzone Asset Tools sidebar with map and model import controls"
+    alt="Killzone Asset Tools sidebar with Material Preview, Import Map, Import Model, and Import Texture panels"
     width="377"
   >
 </p>
@@ -152,8 +153,8 @@ in the 3D View sidebar under **KZ Tools**.
 ## Usage
 
 See the [usage guide](./docs/usage.md) for asset setup, map and model imports,
-material preview options, animation selection, troubleshooting, and companion
-tools.
+material preview options, animation selection, and troubleshooting. The
+command-line scripts are covered in [companion tools](./docs/companion-tools.md).
 
 ## Important boundaries
 
@@ -181,7 +182,9 @@ tools/                   Standalone inspection and import utilities
 tests/                   Pure-Python and Blender smoke tests
 docs/technical-reference.md
                          Format evidence and implementation contracts
-docs/usage.md            Blender workflows and companion tools
+docs/usage.md            Blender workflows
+docs/companion-tools.md  Command-line script options and output
+docs/bundle-format.md    Project-owned bundle and .kzm mesh format
 docs/architecture.md     Implemented architecture and evidence-gated roadmap
 ```
 
@@ -215,7 +218,11 @@ and pull request (`.github/workflows/tests.yml`).
 ## Documentation
 
 - [Usage guide](./docs/usage.md) - asset setup, Blender import workflows,
-  material preview options, troubleshooting, and companion tools
+  material preview options, and troubleshooting
+- [Companion tools](./docs/companion-tools.md) - command-line script options,
+  output, and exit codes
+- [Killzone Asset Bundle format](./docs/bundle-format.md) - folder layout,
+  manifest, `.kzm` meshes, and export limits
 - [Technical reference](./docs/technical-reference.md) - native formats,
   evidence, equations, diagnostics, and unresolved boundaries
 - [Architecture](./docs/architecture.md) - implemented module boundaries,

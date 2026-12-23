@@ -1,7 +1,8 @@
 # Killzone Asset Tools Technical Reference
 
 [Back to the project overview](../README.md) |
-[Architecture](./architecture.md)
+[Architecture](./architecture.md) |
+[Companion tools](./companion-tools.md)
 
 This document records the measured native-format contracts, corpus results,
 runtime evidence, importer policies, diagnostic commands, and unresolved
@@ -25,6 +26,7 @@ from game-format parsers.
   native data containers.
 - Strict parsing and deterministic JSON reporting of the native `FILES.DAT`
   name and entry catalog.
+- Weapon model names read from `WeaponModelSetResource` records.
 - Strict, read-only import of the 19 proven self-contained native background
   textures from an authorized ISO or extracted DAT directory.
 - Strict, read-only experimental import of the default-LOD static render graph
@@ -56,7 +58,8 @@ from game-format parsers.
 - Strict, read-only standalone skinned-model import with Multi expansion,
   LOD0 selection, packed Skeleton parsing, one source-order bone influence at
   weight `1.0` per target, armature modifiers, selected native Materials, and
-  packed decoded textures. Serialized temporary transforms are consumed as
+  packed decoded textures. Static meshes linked to a bone, such as weapons, are
+  imported with the model. Serialized temporary transforms are consumed as
   global inverse-bind matrices and inverted to form the Blender rest pose.
 - Strict packed-animation block and track parsing with all nine time modes,
   exact fixed/adaptive translation decoding, exact scale decoding, bounded
@@ -69,12 +72,10 @@ from game-format parsers.
   updates, ring submission, queue keys, and sort-descriptor packing.
 - Runtime-verified static dual-UV routing, cubic-light vertex RGB, and exact GS
   state for one attribution-bounded three-pass material family.
-- Corpus-verified decoding of 9,327 regular static resources and 164,630
-  packets across all 47 level Cores, including all 18 packet-tail shapes.
 - A verified level render-resource graph with ordinary static instances,
   11,970 collision-backed visual instances, and 753 remaining
   identity-placed direct-world roots.
-- Headless tests against Blender 5.2.
+- Headless tests against Blender 5.2, run in continuous integration.
 
 The bundle coordinate convention is right-handed, Z-up, -Y-forward, in meters.
 The `.kzm` file is a versioned interchange format owned by this project; it is
@@ -451,9 +452,10 @@ with captured repeat/repeat state prove intentional tiling.
 
 Direct STQ retains source V. Core decoders preserve those source-space values,
 including authored repeat-tile offsets. Source row zero is at the top and V
-points down, while Blender mesh UV V points up. Blender image creation reverses
-decoded source rows into Blender's bottom-up pixel storage, and Blender mesh
-creation converts each direct coordinate with `(u, 1-v)`. No modulo
+points down, while Blender mesh UV V points up. Images are packed as PNG
+files with the source rows in top-first order, which Blender loads into its
+bottom-up pixel storage. Mesh creation converts each direct coordinate with
+`(u, 1-v)`. No modulo
 normalization or extra half-texel bias is applied. A bounded axis-aligned
 subset of the optional six-float transform uses the serialized row-vector
 layout `(m00, m01, m10, m11, tx, ty)`. With cross terms effectively zero,
@@ -547,8 +549,8 @@ Street2 references use `ALPHAADD`, so they select the normal palette bank.
 Material `0x01F450D2` is one of those seven references and uses texture
 `0x01F70928` through direct UV0. Its bounded Blender preview applies the
 decoded texture and Native V4-8 color/alpha with the PS2 `128 == 1.0` scale,
-then represents operation 5's source-over equation with a blended Principled
-surface.
+then represents operation 5's source-over equation with an unlit Emission
+surface mixed with a Transparent shader and rendered as `BLENDED`.
 
 Street2 object `Instance 0118 0x0608B5EC` resolves from
 `StaticMeshInstance` object `0x0608B58C` to one 585-triangle regular resource.
@@ -587,11 +589,12 @@ node graph therefore applies:
 decoded INDEX_8 RGBA * Native V4-8 RGBA * (255 / 128)
 ```
 
-and sends the resulting alpha through a Blender `BLENDED` Principled surface
-to approximate the proven source-over GS equation. Material custom properties
-record `single-layer-index8-alphaadd-v4-8`, `INDEX_8`, and the PS2 color-one
-value 128. The small emission boost remains diagnostic because retail
-lighting mode 1 is not reconstructed.
+and uses the resulting alpha to mix unlit Emission with a Transparent shader in
+Blender's `BLENDED` mode, which approximates the proven source-over GS equation.
+The RGB product is evaluated in display-gamma space and saturated at 1.0.
+Material custom properties record `single-layer-index8-alphaadd-v4-8`,
+`INDEX_8`, and the PS2 color-one value 128. Retail lighting mode 1 is not
+reconstructed.
 
 These meshes are serialized static graffiti/poster overlays. They are not
 runtime `DecalResource` projections and remain part of the level's static
@@ -735,6 +738,42 @@ rest scale, which is recorded in `killzone_linked_bone_rest_scale`.
 That Core also stores six mesh tokens more than once. Copies are treated as one
 resource only when their object bytes and CoreStream bytes are identical.
 
+The parser reads these `LinkedStaticMeshResource` fields. The object must be at
+least `0x78` bytes long, and every byte after the visibility flag must be zero:
+
+| Offset | Type | Meaning |
+|---:|---|---|
+| `0x24` | `u32` | Skeleton token; must not be null |
+| `0x28` | `u32` | Static mesh token; must not be null |
+| `0x2C` | `f32[16]` | Row-vector affine matrix relative to the bone |
+| `0x6C` | `u32` | Core string index of the bone name |
+| `0x70` | `u32` | Preserved, meaning unknown |
+| `0x74` | `u8` | Hierarchical visibility flag (`0` or `1`) |
+
+The bone name must match exactly one bone in the Skeleton.
+
+#### Weapon names
+
+Weapon labels come from `WeaponModelSetResource` sections. Each has the usual
+five-word section header and property descriptors, an object count of one, the
+`{1, 1}` prefix, and one 48-byte directory entry. The object therefore satisfies:
+
+```text
+data_offset  = 0x1C + 0x10 * property_count + 0x30
+object_start = section_offset + data_offset + 0x20
+```
+
+| Object offset | Type | Meaning |
+|---:|---|---|
+| `0x10` | `u32` | Core string index of the weapon name |
+| `0x14` | `u32` | `General.Model` token |
+| `0x30` | `u8` | `General.First person` flag (`0` or `1`) |
+
+A record is used only if its property descriptors place `General.Model` and
+`General.First person` at these offsets. Other records, and records with a null
+model, are skipped because the names are labels only. The static mesh linked to
+a named weapon gets the same label with **Mesh** added.
+
 Standalone static roots use the same Multi expansion, LOD0 selection, packet
 decoder, material construction, and packed-image path without creating an
 Armature.
@@ -873,9 +912,9 @@ all 19 authorized-disc samples.
 
 The standalone decoder produces a persistent Blender Image with its archive
 path, source Core SHA-256, decoded RGBA SHA-256, and encoding recorded as
-custom properties. The dedicated sidebar selector is not exposed because the
-retail standalone set consists of menu/loading images; map and model imports
-create their referenced images automatically. The original Core bytes and
+custom properties. The retail standalone set consists of menu/loading images,
+which the **Import Texture** panel lists. Map and model imports create their
+referenced images automatically. The original Core bytes and
 unknown regions remain authoritative. Edited-image native export is
 deliberately unavailable until an encoder and game-side round-trip are
 proven.
@@ -911,6 +950,9 @@ not the table base.
 | `RGB_888` | 36 | 36 | packed RGB base image with host-only opaque alpha |
 | `INVALID_PIXELFORMAT` | 4 | 4 | explicit missing-texture node |
 
+Imports decode pixels only for textures that the selected Materials use. The
+complement bank is decoded only for layers whose palette policy can select it.
+
 No other code in the 23-entry engine enum occurs anywhere in the complete
 catalog. The add-on intentionally rejects those 15 descriptor-only formats
 instead of guessing serialized layouts from names or channel masks.
@@ -938,7 +980,9 @@ bounded single-layer, direct-UV indexed
 retains its target-validated gate; `INDEX_8` additionally requires the exact
 matching serialized render state described above. Texture and vertex RGBA
 are modulated at the PS2 `128 == 1.0` scale and operation 5 is represented as
-source-over transparency.
+source-over transparency. RGB products are evaluated in display-gamma space, as
+described in
+[Material and shader research](./material_shader_research.md#45-orientation-texel-centers-and-color-space).
 
 A second narrow policy admits the two-layer HQ Grounds family:
 indexed `ALPHAADD` on repeated UV0 followed by `ALPHA_8`
@@ -956,11 +1000,13 @@ previewRGB = layer0RGB * sourceAlphaByte / 128
 Map and model imports also connect a bounded layer-0 `WRITE` preview,
 the narrowly admitted HQ Grounds two-layer multiplier, the
 same-texture `MASKEDWRITE + ALPHAADD` foliage cutout, and structurally
-selected decoded-color diagnostics. A small emission boost keeps dark
-diagnostic textures legible without claiming native lighting. Other layers
+selected decoded-color diagnostics. Two opt-in artist modes add a
+`LAYERBUMPDOT3` shading layer to `WRITE` bases and a decoded-color fallback for
+Materials that no other policy admits. Other layers
 remain unconnected when full VU source color, lighting, layer composition, or
-runtime mutation is not reconstructed. Blue warnings identify unresolved
-fallback output rather than a hidden blue source texture.
+runtime mutation is not reconstructed. In a map, an unresolved Material shows the
+Blender object color: orange for direct-world objects and blue for authored instances.
+That blue is a diagnostic color, not a hidden source texture.
 
 ### Runtime decal evidence
 
@@ -1132,8 +1178,8 @@ native multi-pass composition.
 Connected previews use an unlit Emission surface, apply the native
 `alpha_reference >> 1` comparison for all eight alpha-test functions, and
 preprocess mixed repeat/clamp axes independently. Materials identify their
-profile as `bounded-native-preview`, `artist-approximation`, or `unresolved`
-and retain a JSON list of unimplemented native state. The same material path
+profile as `bounded-native-preview`, `artist-approximation`, `artist-fallback`,
+or `unresolved` and retain a JSON list of unimplemented native state. The same material path
 is used by static and standalone skinned meshes.
 For diagnostic `ALPHAADD` layers that fall outside exact GS-state admission
 but have serialized Native V4-8 data, the visible preview applies the measured
@@ -1162,10 +1208,14 @@ root:
   --texture-log '.\probe-output\level10-mountainpass-texture-investigation.json'
 ```
 
+See [Companion tools](./companion-tools.md#kz_level_previewpy) for all options
+and texture-log statuses.
+
 `resolved-packed-image` means the serialized provider resolved, decoded, and
 survived as a packed Blender Image. It does not claim that the complete native
 material renders exactly. `diagnostic-write-preview` identifies purpose-built
-layer-0 `WRITE` previews, `diagnostic-color-preview` identifies a structurally
+layer-0 `WRITE` previews, `bounded-alphaadd-preview` identifies single-layer
+V4-8 `ALPHAADD` previews, `diagnostic-color-preview` identifies a structurally
 selected decoded color layer, and
 `resolved-bounded-alphaadd-layerbumpdot3-composition` identifies both layers
 of the admitted HQ Grounds composition. That status retains explicit reasons
@@ -1182,11 +1232,13 @@ alpha, and missing UV data.
 
 The prior Mountain Pass validation resolves all 299 selected textures with no
 missing providers: 231 `ALPHA_8`, 47 `INDEX_8`, 18 `INDEX_4`, two
-`RGBA_8888`, and one `RGB_888`. It connected 276 of 277 selected Materials:
-256 layer-0 `WRITE` previews and 20 decoded-color diagnostics. The structural
-`MASKEDWRITE` foliage cutout now admits the remaining family; a retail rerun
-is still required before recording a 277/277 fixture result. Exact bounded
-V4-8 `ALPHAADD` admission remains zero for this level.
+`RGBA_8888`, and one `RGB_888`. A rerun with the 0.16.0 importer connects 276
+of 277 selected Materials: 257 layer-0 `WRITE` previews and 19 decoded-color
+diagnostics, two of which apply Native V4-8. The remaining Material,
+`0x00FB09EA`, combines `ALPHAADD` with an `ALPHAMUL` layer that uses the
+generated environment route, so no default policy admits it. The `MASKEDWRITE`
+foliage cutout and exact bounded V4-8 `ALPHAADD` previews admit no Material in
+this level.
 
 HQ Grounds Materials `0x0054515A` and `0x005450C0` are the admitted
 target pair. The same structural and V4-8-alpha gate also admits Materials
@@ -1266,18 +1318,8 @@ objects, higher LOD selection, and native export are not imported.
 
 ## Bundle layout
 
-```text
-bundle/
-  manifest.json
-  meshes/
-    example.kzm
-  original/
-    example.mss
-```
-
-Each mesh entry contains the `.kzm` path and digest, material metadata, and an
-optional opaque source blob with its format label and digest. The manifest is
-written last so an interrupted export is not presented as a complete bundle.
+See [Killzone Asset Bundle format](./bundle-format.md) for the folder layout,
+manifest fields, and `.kzm` binary layout.
 
 ## Next evidence gate
 

@@ -55,19 +55,21 @@ The labels used here are:
 - **Host approximation**: a useful Blender rendering choice, not a game-format
   claim.
 
-Research snapshot: **2026-10-23**.
+Research snapshot: **2026-10-23**. Paths that begin with
+`KillzoneRecomp-Extended` refer to a separate checkout. Files under
+`probe-output` are local evidence and are not part of this repository.
 
 | Source | Snapshot used | Role |
 |---|---|---|
-| `D:\Github\Killzone_Blender` | HEAD `3005cb6c262f27c1310191dfe4362d03879de9a4` plus the pre-existing local working tree | Parser, Blender adapter, tests, and local probe output |
-| `D:\Github\KillzoneRecomp-Extended` | HEAD `437e86b55aeaed14b05142cf35758c0e44b3faab` plus the pre-existing local working tree | Executable analysis, GS traces, renderer integration, and format corpus |
-| `D:\Github\KillzoneRecomp-Extended\ext\pcsx2` | `d3e6982a3e36647d642bcd805d3ca5b442d0975c` | Independent GS registers, local-memory layouts, CLUT behavior, and raster state |
+| This repository | HEAD `3005cb6c262f27c1310191dfe4362d03879de9a4` plus the pre-existing local working tree | Parser, Blender adapter, tests, and local probe output |
+| `KillzoneRecomp-Extended` | HEAD `437e86b55aeaed14b05142cf35758c0e44b3faab` plus the pre-existing local working tree | Executable analysis, GS traces, renderer integration, and format corpus |
+| `KillzoneRecomp-Extended\ext\pcsx2` | `d3e6982a3e36647d642bcd805d3ca5b442d0975c` | Independent GS registers, local-memory layouts, CLUT behavior, and raster state |
 
 The principal local evidence is:
 
-- `D:\Github\KillzoneRecomp-Extended\docs\assetforms.md`, especially sections
+- `KillzoneRecomp-Extended\docs\assetforms.md`, especially sections
   3.2-3.8, 4.5-4.14, 5.4, 6.7, and 10;
-- `D:\Github\KillzoneRecomp-Extended\docs\findings.md`, especially the
+- `KillzoneRecomp-Extended\docs\findings.md`, especially the
   post-process, fog/draw-distance, shadow, and specular findings;
 - `io_scene_killzone\core\native_level_material.py`,
   `io_scene_killzone\core\native_texture.py`,
@@ -103,8 +105,8 @@ the archives.
 ### 3.1 Serialized Material grammar
 
 `io_scene_killzone\core\native_level_material.py` defines
-`NativeMaterialLayer` at line 115 and parses selected Materials in
-`parse_selected_materials` at line 878. The stable serialized grammar is:
+`NativeMaterialLayer` and parses selected Materials in
+`parse_selected_materials`. The stable serialized grammar is:
 
 ```text
 0x00  u32  layer_count
@@ -491,7 +493,8 @@ rgb = texture_rgb * vertex_rgb * (255 / 128)
 ```
 
 The bounded importer preview implements this scale in
-`_connect_v4_8_modulation`. That does not prove final lighting: the cubic
+`_connect_v4_8_modulation`, evaluated in display-gamma space as described in
+section 4.5. That does not prove final lighting: the cubic
 term is still absent. V4-8 alpha is continuation-dependent. One path ignores
 it and emits constant alpha 64; another can use half of the vertex byte.
 Never wire V4-8 alpha globally without proving the active VU continuation.
@@ -683,7 +686,7 @@ rasterizer with `D3D11_CULL_NONE`
 with culling occurring, if at all, before GS rasterization.
 
 Killzone's native front-face convention and exact VU/EE culling path remain
-unknown. `_corrected_triangle` in `native_level_io.py` flips a triangle when
+unknown. `flip_inconsistent_windings` in `native_blender_data.py` flips a triangle when
 its geometric cross product disagrees with averaged imported normals. This is
 a useful diagnostic repair, not proof of source winding. Keep Material
 **Backface Culling** disabled by default and validate silhouettes before
@@ -804,8 +807,8 @@ Cout = min(255, (Cd * As) >> 7)
 
 The Blender native-reference graph uses the continuous factor `As / 128`
 against layer-0 RGB and preserves its above-one brightening range. It does not
-claim to reconstruct framebuffer history before layer 0 or exact byte
-rounding/final channel saturation. Lighting mode 1 also uses serialized V4-8
+claim to reconstruct framebuffer history before layer 0 or exact byte rounding.
+The result is saturated at 1.0 to match the GS channel clamp. Lighting mode 1 also uses serialized V4-8
 RGB in the base preview, while complete native lighting remains a limitation.
 Admission requires the exact two-layer state, a per-material V4-8 stream, and
 uniform alpha 127.
@@ -880,8 +883,8 @@ Safe policy:
 - do not derive native Emission Strength from them;
 - after a palette/material trace, approximate the post effect with an
   emission AOV and Blender compositor Glare/Fog Glow, clearly labeled;
-- treat the importer's current Emission Strength `0.35` as visibility aid
-  only.
+- treat the importer's Emission surface as an unlit display of decoded color,
+  not as native glow.
 
 ### 8.6 Projective and stencil shadows
 
@@ -988,13 +991,13 @@ for a proved cutout or blend. Set Metallic to zero unless the artist opts in;
 choose Roughness as an explicit host setting. Principled Alpha also requires
 an Eevee render method.
 
-This profile should carry properties such as:
+This Principled profile is a proposal; current previews are unlit. Like them,
+it should carry these Material properties:
 
 ```text
 killzone_shader_profile = "artist-approximation"
-killzone_unimplemented_state = [...]
-killzone_source_operation = ...
-killzone_source_coordinate_selector = ...
+killzone_shader_unimplemented_state_json = [...]
+killzone_layers_json = [...]    # operation and coordinate selector per layer
 ```
 
 It is preferable to a misleading graph that looks finished but silently
@@ -1025,23 +1028,24 @@ drops native passes.
 | `native_level_io.py:_connect_layer_coordinates` | Direct selectors 0-7 use named host-corrected Native UV maps; axis-aligned six-float scale/offset is connected | Generated selectors, selector 11, and rotated/sheared transforms remain unconnected |
 | `native_level_io.py:_native_material` | Every layer remains inspectable; admitted profiles connect labeled bounded or artist-approximation output and retain JSON/custom-property state | General destination-dependent multipass composition and runtime mutation remain unresolved |
 | `supports_bounded_native_alphaadd_preview`, `supports_diagnostic_native_maskedwrite_alphaadd_preview`, `select_native_color_diagnostic_layer`, `enable_bounded_native_material_previews` | Narrow WRITE/ALPHAADD, structural MASKEDWRITE foliage, and color diagnostics avoid pretending all layers are solved | No general depth/framebuffer policy, exact multi-pass stack, runtime mutation support, or exact MASKEDWRITE + ALPHAADD collapse |
-| `_connect_v4_8_modulation` | Correct initial texture × V4-8 × `255/128` scaling for admitted families | Cubic lighting and path-dependent V4-8 alpha are absent; alpha is host-clamped |
+| `_connect_v4_8_modulation` | Correct initial texture × V4-8 × `255/128` scaling for admitted families, in display-gamma space with RGB saturation | Cubic lighting and path-dependent V4-8 alpha are absent; alpha is host-clamped |
 | Animated layer branch in `_native_material` | Retains all tokens and durations | Displays frame zero only |
 | `_build_resource_mesh` and skinned adapter | Up to four host-corrected UV pairs, repeat offsets, optional V4-8, per-face Material IDs, and shared preview policies | Missing mesh lighting/shadow property use, LightZone selection, and proved front-face policy |
-| `_corrected_triangle` | Produces usable diagnostic winding | Normal-guided correction is not native culling evidence |
+| `native_blender_data.py:flip_inconsistent_windings` | Produces usable diagnostic winding | Normal-guided correction is not native culling evidence |
 | Whole level importer | Static render graph, selected Materials/textures, placements | RenderZone, LightZone, lights, projectors, fog controller, and post effects are not reconstructed |
 
-Fallback Principled Metallic `0.08`, Roughness `0.72`, and diagnostic preview
-Emission Strength `0.35` are host choices. They must not be cited as decoded
-Killzone parameters.
+Connected previews use an Emission shader at strength 1.0. The Principled node
+remains in the node tree but no longer drives the output. Its Roughness `0.72`
+and Emission Strength `0.35`, and the map fallback material's Metallic `0.08`,
+are host choices. They must not be cited as decoded Killzone parameters.
 
 ## 11. Implementation status and prioritized remaining plan
 
 ### P0 — exact, low-risk foundations
 
-1. **Implemented:** add an explicit material profile/status enum: raw
-   reference, bounded native
-   preview, artist approximation, or unresolved. Keep the existing raw layer
+1. **Implemented:** add an explicit material profile/status enum: bounded
+   native preview, artist approximation, artist fallback, or unresolved. A raw
+   reference profile remains open. Keep the existing raw layer
    JSON and list every ignored state.
 2. **Implemented for admitted direct-coordinate paths:** create reusable node
    groups for named UV selection, per-axis repeat/clamp, PS2 `128 == 1`
