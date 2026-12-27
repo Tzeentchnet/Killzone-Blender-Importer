@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import unittest
 
 from io_scene_killzone.core.errors import CoreFormatError
+from io_scene_killzone.core.native_core_files import parse_glow_palette
 from io_scene_killzone.core.native_level import (
     NativeCoreObject,
     NativeObjectKey,
@@ -19,14 +20,10 @@ from io_scene_killzone.core.native_level_material import (
     material_complement_texture_tokens,
     native_alpha_reference_byte,
     native_alpha_test_passes,
-    native_layerbumpdot3_blend_byte,
-    native_layerbumpdot3_multiplier,
-    native_layerbumpdot3_source_alpha_byte,
     parse_animated_textures,
     parse_level_textures,
     parse_selected_material_set,
     parse_selected_materials,
-    supports_bounded_native_layerbumpdot3_preview,
     supports_diagnostic_native_maskedwrite_alphaadd_preview,
 )
 
@@ -116,21 +113,21 @@ def _layer(
     return bytes(data)
 
 
-def _bounded_layerbumpdot3_layer(
+def _layerbumpdot3_layer(
     resource_token: int,
     *,
     operation: int,
-    lighting_mode: int,
+    culling_mode: int,
     framebuffer_selector: int,
     wrap: int,
-    tfx_policy: int,
+    color_source_mode: int,
     selector: int,
 ) -> bytes:
     data = bytearray(0x40)
     struct.pack_into("<I", data, 0, resource_token)
     struct.pack_into("<I", data, 8, 0x74)
     data[0x0C] = operation
-    data[0x0D] = lighting_mode
+    data[0x0D] = culling_mode
     data[0x0E] = 1
     data[0x0F] = framebuffer_selector
     data[0x10] = 3
@@ -139,7 +136,7 @@ def _bounded_layerbumpdot3_layer(
     data[0x14] = wrap
     data[0x15] = 4
     data[0x16] = 1
-    data[0x18] = tfx_policy
+    data[0x18] = color_source_mode
     data[0x1A] = 255
     struct.pack_into("<4f", data, 0x1C, 0.0, 0.5, 0.5, 1.0)
     data[0x31] = selector
@@ -147,8 +144,8 @@ def _bounded_layerbumpdot3_layer(
     return bytes(data)
 
 
-def _bounded_layerbumpdot3_fixture(
-    lighting_mode: int,
+def _layerbumpdot3_fixture(
+    culling_mode: int,
 ) -> tuple[tuple[object, ...], dict[int, object]]:
     texture_object, payload = _index8_texture(
         key_index=0,
@@ -170,22 +167,22 @@ def _bounded_layerbumpdot3_fixture(
     material_blob = (
         struct.pack("<I", 2)
         + bytes(0x14)
-        + _bounded_layerbumpdot3_layer(
+        + _layerbumpdot3_layer(
             0x1000,
             operation=5,
-            lighting_mode=lighting_mode,
+            culling_mode=culling_mode,
             framebuffer_selector=1,
             wrap=0,
-            tfx_policy=1,
+            color_source_mode=1,
             selector=0,
         )
-        + _bounded_layerbumpdot3_layer(
+        + _layerbumpdot3_layer(
             0x2000,
             operation=18,
-            lighting_mode=lighting_mode,
+            culling_mode=culling_mode,
             framebuffer_selector=0,
             wrap=1,
-            tfx_policy=3,
+            color_source_mode=3,
             selector=1,
         )
         + struct.pack("<2I", 0x12345678, 0)
@@ -213,7 +210,7 @@ def _bounded_layerbumpdot3_fixture(
 
 def _maskedwrite_alphaadd_fixture(
 ) -> tuple[tuple[object, ...], dict[int, object]]:
-    layers, textures = _bounded_layerbumpdot3_fixture(0)
+    layers, textures = _layerbumpdot3_fixture(0)
     base, detail = layers
     masked_write = replace(
         base,
@@ -382,7 +379,7 @@ class NativeLevelMaterialTests(unittest.TestCase):
             both.base_rgba_complement[3::4],
         )
 
-        layers, _ = _bounded_layerbumpdot3_fixture(0)
+        layers, _ = _layerbumpdot3_fixture(0)
         material = SimpleNamespace(object_id=0x3000, layers=layers)
         self.assertEqual(
             material_complement_texture_tokens((0x3000,), (material,), ()),
@@ -397,6 +394,38 @@ class NativeLevelMaterialTests(unittest.TestCase):
             material_complement_texture_tokens((0x3000,), (material,), ()),
             (0x2000,),
         )
+
+    def test_glow_textures_use_the_palette_of_the_game(self) -> None:
+        # An Adobe colour table: 256 colours, a count and a transparent index.
+        table = bytes(
+            value for index in range(256) for value in (index, 1, 2)
+        ) + bytes(4)
+        palette = parse_glow_palette(table)
+        self.assertEqual(len(palette), 0x400)
+        self.assertFalse(any(palette[: 128 * 4]))
+        self.assertEqual(palette[128 * 4 :][:4], bytes((127, 1, 2, 128)))
+        self.assertEqual(palette[-4:], bytes((0, 1, 2, 255)))
+        with self.assertRaisesRegex(CoreFormatError, "truncated"):
+            parse_glow_palette(table[:383])
+
+        texture_object, payload = _index8_texture(
+            key_index=0,
+            object_id=0x2000,
+            stream_offset=0,
+        )
+        _, (deferred,) = parse_level_textures(
+            (texture_object,),
+            bytes((255,)) * 0x80 + payload[0x80:],
+            decode_pixels=False,
+        )
+        glow = replace(
+            deferred, pixel_format=4, pixel_format_name="GLOW_8"
+        )
+        self.assertIsNone(decode_level_texture_pixels(glow).base_rgba)
+        decoded = decode_level_texture_pixels(glow, glow_palette=palette)
+        self.assertEqual(decoded.decode_status, "decoded-glow8-game-palette")
+        assert decoded.base_rgba is not None
+        self.assertEqual(decoded.base_rgba[:4], bytes((0, 1, 2, 255)))
 
     def test_rejects_non_equivalent_duplicate_texture_tokens(self) -> None:
         first, payload = _index8_texture(
@@ -435,6 +464,7 @@ class NativeLevelMaterialTests(unittest.TestCase):
         animation_blob = bytearray(0x30)
         struct.pack_into("<I", animation_blob, 0, 1)
         struct.pack_into("<If", animation_blob, 0x20, 0x1000, 0.25)
+        struct.pack_into("<f", animation_blob, 0x28, 1.5)
         animation_object = _object(
             key_index=1,
             type_name="AnimatedTexture",
@@ -481,7 +511,7 @@ class NativeLevelMaterialTests(unittest.TestCase):
                 operation=5,
                 selector=1,
             )
-            + struct.pack("<2I", 0x12345678, 0)
+            + struct.pack("<2I", 27, 0)
         )
         material_object = _object(
             key_index=2,
@@ -513,6 +543,9 @@ class NativeLevelMaterialTests(unittest.TestCase):
         self.assertEqual(materials[0].layers[3].operation, 5)
         self.assertEqual(materials[0].layers[3].coordinate_selector, 1)
         self.assertTrue(materials[0].layers[3].uses_default_transform)
+        self.assertEqual(materials[0].surface_name, "Wood")
+        self.assertEqual(replace(materials[0], surface=5).surface_name, "")
+        self.assertEqual(animations[0].speed, 1.5)
         plan = build_level_material_plan(
             (0x3000,),
             (),
@@ -521,102 +554,6 @@ class NativeLevelMaterialTests(unittest.TestCase):
         )
         self.assertEqual(plan.direct_texture_tokens, (0x1000,))
         self.assertEqual(plan.instance_texture_tokens, ())
-
-    def test_admits_bounded_alphaadd_layerbumpdot3_family(self) -> None:
-        for lighting_mode in (0, 1):
-            with self.subTest(lighting_mode=lighting_mode):
-                layers, textures = _bounded_layerbumpdot3_fixture(
-                    lighting_mode
-                )
-                self.assertTrue(
-                    supports_bounded_native_layerbumpdot3_preview(
-                        layers,
-                        textures,
-                    )
-                )
-
-        layers, textures = _bounded_layerbumpdot3_fixture(1)
-        base = textures[0x1000]
-        textures[0x1000] = replace(
-            base,
-            pixel_format=0,
-            pixel_format_name="INDEX_4",
-            decode_status="decoded-index4-two-bank",
-        )
-        self.assertTrue(
-            supports_bounded_native_layerbumpdot3_preview(
-                layers,
-                textures,
-            )
-        )
-
-    def test_rejects_layerbumpdot3_near_misses(self) -> None:
-        layers, textures = _bounded_layerbumpdot3_fixture(0)
-        base, detail = layers
-        near_misses = (
-            (replace(base, operation=0), detail),
-            (base, replace(detail, operation=17)),
-            (base, replace(detail, coordinate_selector=0)),
-            (base, replace(detail, wrap_t=0)),
-            (base, replace(detail, lighting_mode=1)),
-            (base, replace(detail, z_write=0)),
-            (base, replace(detail, vu_features=(True, False))),
-            (base, detail, detail),
-        )
-        for candidate in near_misses:
-            with self.subTest(candidate=candidate):
-                self.assertFalse(
-                    supports_bounded_native_layerbumpdot3_preview(
-                        candidate,
-                        textures,
-                    )
-                )
-
-        wrong_base = replace(
-            textures[0x1000],
-            pixel_format=5,
-            pixel_format_name="RGBA_8888",
-            decode_status="decoded-rgba8888",
-        )
-        self.assertFalse(
-            supports_bounded_native_layerbumpdot3_preview(
-                layers,
-                {**textures, 0x1000: wrong_base},
-            )
-        )
-        wrong_detail = replace(
-            textures[0x2000],
-            pixel_format=1,
-            pixel_format_name="INDEX_8",
-            decode_status="decoded-index8-csm1",
-        )
-        self.assertFalse(
-            supports_bounded_native_layerbumpdot3_preview(
-                layers,
-                {**textures, 0x2000: wrong_detail},
-            )
-        )
-
-    def test_applies_layerbumpdot3_highlight_and_blend_bytes(self) -> None:
-        self.assertEqual(native_layerbumpdot3_source_alpha_byte(0), 63)
-        self.assertEqual(native_layerbumpdot3_source_alpha_byte(191), 254)
-        self.assertEqual(native_layerbumpdot3_source_alpha_byte(192), 255)
-        self.assertEqual(native_layerbumpdot3_source_alpha_byte(255), 255)
-        self.assertEqual(
-            native_layerbumpdot3_multiplier(0),
-            63.0 / 128.0,
-        )
-        self.assertEqual(
-            native_layerbumpdot3_multiplier(192),
-            255.0 / 128.0,
-        )
-        self.assertEqual(native_layerbumpdot3_blend_byte(128, 0), 63)
-        self.assertEqual(native_layerbumpdot3_blend_byte(255, 65), 255)
-        self.assertEqual(native_layerbumpdot3_blend_byte(255, 192), 255)
-        with self.assertRaises(ValueError):
-            native_layerbumpdot3_source_alpha_byte(256)
-        with self.assertRaises(ValueError):
-            native_layerbumpdot3_blend_byte(-1, 0)
 
     def test_admits_diagnostic_maskedwrite_alphaadd_family(self) -> None:
         layers, textures = _maskedwrite_alphaadd_fixture()

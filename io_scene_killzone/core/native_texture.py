@@ -33,8 +33,11 @@ _CHUNK_SIZES_OFFSET = 0xE8
 _SUPPORTED_WIDTH = 512
 _SUPPORTED_HEIGHT = 512
 _SUPPORTED_CHUNK_SIZES = (0x8000,) * 8 + (0x500,)
+# Like every other 256-colour palette on the disc, the palette chunk starts
+# with a 16-byte zero header that is not part of the colours.
+_PALETTE_HEADER_SIZE = 0x10
 _PALETTE_SIZE = 256 * 4
-_SUPPORTED_AUXILIARY_SIZE = 0x100
+_SUPPORTED_AUXILIARY_SIZE = 0xF0
 _SUPPORTED_FOOTER_SIZE = 0x78
 
 
@@ -277,7 +280,10 @@ def parse_native_texture(data: bytes) -> NativeTexture:
         )
 
     swizzled_indices = body[payload_offset : payload_offset + image_size]
-    palette_offset = payload_offset + image_size
+    palette_header_offset = payload_offset + image_size
+    palette_offset = palette_header_offset + _PALETTE_HEADER_SIZE
+    if any(body[palette_header_offset:palette_offset]):
+        raise CoreFormatError("Core Texture palette header is non-zero")
     raw_palette = body[palette_offset : palette_offset + _PALETTE_SIZE]
     auxiliary_offset = palette_offset + _PALETTE_SIZE
     auxiliary_end = auxiliary_offset + _SUPPORTED_AUXILIARY_SIZE

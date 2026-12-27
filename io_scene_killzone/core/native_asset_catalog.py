@@ -8,12 +8,19 @@ from dataclasses import asdict, dataclass
 import json
 from pathlib import Path, PurePosixPath
 import re
+import struct
 from typing import Any, Mapping
 
 from .archive_source import KillzoneArchiveSource
-from .core_format import core_header_prefix_size, parse_core_header
+from .core_format import (
+    CoreHeader,
+    core_header_prefix_size,
+    parse_core_header,
+)
 from .errors import CoreFormatError
 from .killzone_dat import CatalogEntry
+from .native_character import NativeCharacter, discover_native_characters
+from .native_core_sections import NativeCoreSection, iter_native_core_fields
 from .native_level import (
     collapse_equivalent_mesh_resources,
     expand_native_static_resource,
@@ -30,7 +37,11 @@ from .native_weapon_set import (
 )
 
 
-NATIVE_ASSET_CACHE_VERSION = 3
+NATIVE_ASSET_CACHE_VERSION = 4
+
+# In a ``Texture``, and the format of those that are empty.
+_PIXEL_FORMAT_OFFSET = 0x28
+_NO_PICTURE = 22
 
 _CAMPAIGN_NAMES = {
     1: "Helghast Assault",
@@ -125,11 +136,14 @@ class NativeCachedTexture:
     display_name: str
     texture_name: str
     size: int
+    # 0 if the file only holds this one texture.
+    texture_token: int = 0
 
 
 @dataclass(frozen=True, slots=True)
 class NativeCachedModel:
     path: str
+    # Empty for files that hold everything themselves.
     corestream_path: str
     display_name: str
     kind: str
@@ -379,13 +393,13 @@ def _model_display_name(
     root_token: int,
     *,
     include_token: bool,
-    weapon_name: str | None = None,
+    name: str | None = None,
 ) -> str:
     kind_label = "Skinned" if kind == "skinned" else "Static"
     suffix = (
         f", 0x{root_token:08X}" if include_token else ""
     )
-    base_name = weapon_name or _model_base_name(path)
+    base_name = name or _model_base_name(path)
     return f"{base_name} ({kind_label}{suffix})"
 
 
@@ -405,6 +419,63 @@ def _weapon_names_by_token(
         token: "Weapon " + " / ".join(labels)
         for token, labels in names.items()
     }
+
+
+def _named_textures(
+    path: str,
+    header: CoreHeader,
+    sections: tuple[NativeCoreSection, ...],
+) -> tuple[NativeCachedTexture, ...]:
+    """The pictures of menus, which are the textures that scripts ask for.
+
+    All others only have the name of their type, and come with the models.
+    """
+
+    result: list[NativeCachedTexture] = []
+    for obj, fields in iter_native_core_fields(header, sections, "Texture"):
+        if len(obj.blob) < _PIXEL_FORMAT_OFFSET + 4:
+            raise CoreFormatError(
+                f"Texture 0x{obj.object_id:08X} is truncated"
+            )
+        (pixel_format,) = struct.unpack_from(
+            "<I", obj.blob, _PIXEL_FORMAT_OFFSET
+        )
+        if (
+            not fields.flag("General.Name is identifier")
+            or pixel_format == _NO_PICTURE
+        ):
+            continue
+        name = fields.string("General.Name")
+        result.append(
+            NativeCachedTexture(
+                path=path,
+                display_name=f"{_model_base_name(path)}: {name}",
+                texture_name=name,
+                size=len(obj.blob) + obj.stream_size,
+                texture_token=obj.object_id,
+            )
+        )
+    return tuple(result)
+
+
+def _character_names_by_token(
+    path: str,
+    characters: tuple[NativeCharacter, ...],
+) -> dict[int, str]:
+    names: dict[int, str] = {}
+    for character in characters:
+        name = _friendly_words(character.name)
+        if "." not in character.name:
+            # In the menu, they only have their own names.
+            name = f"{_model_base_name(path)} {name}"
+        for token, suffix in (
+            (character.model_token, ""),
+            (character.head_token, " Head"),
+            (character.expressive_head_token, " Head For Expressions"),
+        ):
+            if token:
+                names.setdefault(token, name + suffix)
+    return names
 
 
 def _animation_bank_display_name(path: str, clip_count: int) -> str:
@@ -519,10 +590,12 @@ def scan_native_asset_catalog(
                 for value in header.strings
                 if value.utf8 is not None
             }
+            holds_all = header.variant == 1
             if (
-                header.variant != 5
-                or stream_entry is None
-                or not string_types.intersection(_CANDIDATE_TYPES)
+                holds_all is not (stream_entry is None)
+                or not string_types.intersection(
+                    _CANDIDATE_TYPES | ({"Texture"} if holds_all else set())
+                )
             ):
                 continue
 
@@ -530,8 +603,12 @@ def scan_native_asset_catalog(
                 core_data = source.read_entry_range(entry, 0, entry.size)
                 core_header, sections = parse_native_core_sections(
                     core_data,
-                    stream_entry.size,
+                    0 if stream_entry is None else stream_entry.size,
                 )
+                if holds_all:
+                    textures.extend(
+                        _named_textures(path, core_header, sections)
+                    )
             except CoreFormatError as exc:
                 issues.append(
                     NativeAssetScanIssue(path=path, message=str(exc))
@@ -573,8 +650,10 @@ def scan_native_asset_catalog(
             def read_stream(
                 offset: int,
                 size: int,
-                stream_entry: CatalogEntry = stream_entry,
+                stream_entry: CatalogEntry | None = stream_entry,
             ) -> bytes:
+                if stream_entry is None:
+                    return b""
                 return source.read_entry_range(stream_entry, offset, size)
 
             pending_models: list[
@@ -637,17 +716,26 @@ def scan_native_asset_catalog(
                     )
                 )
 
-            weapon_names = _weapon_names_by_token(
-                discover_native_weapon_model_sets(core_data, core_header)
+            names = _weapon_names_by_token(
+                discover_native_weapon_model_sets(core_header, sections)
             )
             # A linked weapon's static mesh is also a selectable static root.
             for root in skinned_roots:
-                if root.object_id in weapon_names:
+                if root.object_id in names:
                     for token in root.linked_static_tokens:
-                        weapon_names.setdefault(
-                            token,
-                            weapon_names[root.object_id] + " Mesh",
+                        names.setdefault(
+                            token, names[root.object_id] + " Mesh"
                         )
+            try:
+                characters = discover_native_characters(core_header, sections)
+            except CoreFormatError as exc:
+                issues.append(
+                    NativeAssetScanIssue(
+                        path=path, message=f"Character scan: {exc}"
+                    )
+                )
+            else:
+                names.update(_character_names_by_token(path, characters))
             root_kind_counts = Counter(
                 kind for kind, _, _, _ in pending_models
             )
@@ -655,13 +743,13 @@ def scan_native_asset_catalog(
                 models.append(
                     NativeCachedModel(
                         path=path,
-                        corestream_path=stream_path,
+                        corestream_path="" if holds_all else stream_path,
                         display_name=_model_display_name(
                             path,
                             kind,
                             token,
                             include_token=root_kind_counts[kind] > 1,
-                            weapon_name=weapon_names.get(token),
+                            name=names.get(token),
                         ),
                         kind=kind,
                         root_token=token,
@@ -683,7 +771,13 @@ def scan_native_asset_catalog(
                 sorted(maps, key=lambda asset: native_map_sort_key(asset.path))
             ),
             textures=tuple(
-                sorted(textures, key=lambda asset: _natural_key(asset.path))
+                sorted(
+                    textures,
+                    key=lambda asset: (
+                        _natural_key(asset.path),
+                        _natural_key(asset.display_name),
+                    ),
+                )
             ),
             models=tuple(
                 sorted(

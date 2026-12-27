@@ -58,6 +58,15 @@ class NativeTextureTests(unittest.TestCase):
         ):
             parse_native_texture(bytes(data))
 
+    def test_rejects_non_zero_palette_header(self) -> None:
+        data = bytearray(create_fixture_native_texture_core()[0])
+        body_offset = core_header_prefix_size(data[:24], len(data))
+        palette_header = body_offset + 0xE8 + 9 * 4 + 512 * 512
+        data[palette_header] = 1
+
+        with self.assertRaisesRegex(CoreFormatError, "palette header"):
+            parse_native_texture(bytes(data))
+
     def test_rejects_unproven_property_schema(self) -> None:
         data = bytearray(create_fixture_native_texture_core()[0])
         marker = b"General.No streaming"

@@ -298,7 +298,7 @@ def create_fixture_native_texture_core(
 
     chunk_sizes = (0x8000,) * 8 + (0x500,)
     payload_offset = 0xE8 + len(chunk_sizes) * 4
-    auxiliary_payload = bytes(range(256))
+    auxiliary_payload = bytes(range(0xF0))
     opaque_footer = b"OPAQUE-FOOTER" + bytes(120 - len(b"OPAQUE-FOOTER"))
     body = bytearray(payload_offset + sum(chunk_sizes) + len(opaque_footer))
     struct.pack_into("<I", body, 0x00, 0xAC)
@@ -307,7 +307,8 @@ def create_fixture_native_texture_core(
     struct.pack_into("<9I", body, 0xE8, *chunk_sizes)
     cursor = payload_offset
     body[cursor : cursor + len(swizzled_indices)] = swizzled_indices
-    cursor += len(swizzled_indices)
+    # The palette chunk opens with a 16-byte zero header.
+    cursor += len(swizzled_indices) + 0x10
     body[cursor : cursor + len(raw_palette)] = raw_palette
     cursor += len(raw_palette)
     body[cursor : cursor + len(auxiliary_payload)] = auxiliary_payload
@@ -338,6 +339,212 @@ def create_fixture_native_texture_core(
         auxiliary_payload,
         opaque_footer,
     )
+
+
+def create_fixture_section(
+    type_index: int,
+    objects: tuple[tuple[int, bytes, int, int], ...],
+    *,
+    properties: tuple[tuple[int, int, int], ...] = (),
+    has_identity: bool = True,
+    has_streams: bool = True,
+    has_stream_group: bool = False,
+) -> bytes:
+    """One Core section.
+
+    ``objects`` are token, bytes, and stream offset and size. ``properties``
+    are the string index of the name, the kind, and the layout word.
+    """
+
+    directory = b""
+    for token, blob, stream_offset, stream_size in objects:
+        directory += struct.pack("<2I", len(blob), token)
+        if has_identity:
+            directory += struct.pack("<4I", 1, 2, 3, 4)
+        if has_streams:
+            directory += struct.pack("<2I", stream_offset, stream_size)
+        if has_stream_group:
+            directory += bytes(8)
+    directory_end = 0x1C + len(properties) * 16 + len(directory)
+    data_offset = ((directory_end + 4 + 0x0F) & ~0x0F) - 4
+    return (
+        struct.pack(
+            "<5I", data_offset, type_index, len(objects), 0, len(properties)
+        )
+        + b"".join(
+            struct.pack("<4I", *value, 0xFFFFFFFF) for value in properties
+        )
+        + struct.pack("<2I", has_identity, has_streams)
+        + directory
+        + bytes(data_offset + 4 - directory_end)
+        + b"".join(blob for _, blob, _, _ in objects)
+    )
+
+
+def create_fixture_core_body(*sections: bytes) -> bytes:
+    return b"".join(sections) + b"\xff" * 4
+
+
+class FixtureCore:
+    """A Core of objects whose fields are given by name.
+
+    The kind of a field follows from its value: ``bool``, ``int``, ``float``,
+    ``str``, ``bytes``, a tuple of floats, or a list of such for an array.
+    """
+
+    def __init__(self) -> None:
+        self._strings: list[str] = []
+        self._types: dict[str, list[tuple[int, dict[str, object]]]] = {}
+
+    def add(self, type_name: str, token: int, **fields: object) -> None:
+        """Underscores in names stand for spaces, and two for a dot."""
+
+        self._types.setdefault(type_name, []).append(
+            (
+                token,
+                {
+                    name.replace("__", ".").replace("_", " "): value
+                    for name, value in fields.items()
+                },
+            )
+        )
+
+    def _string(self, value: str) -> int:
+        if value not in self._strings:
+            self._strings.append(value)
+        return self._strings.index(value)
+
+    def _pack(self, value: object) -> tuple[int, int, int, bytes]:
+        """Kind, layout word, alignment and bytes of a value."""
+
+        if isinstance(value, bool):
+            return 0x424F4F4C, 0x10000001, 1, bytes((value,))
+        if isinstance(value, int):
+            return 0x44574F52, 0x40000004, 4, struct.pack("<I", value)
+        if isinstance(value, float):
+            return 0x464C4F41, 0x40000004, 4, struct.pack("<f", value)
+        if isinstance(value, str):
+            data = struct.pack("<I", self._string(value))
+            return 0x53545220, 0xFFFFFFFF, 4, data
+        if not isinstance(value, bytes):
+            value = struct.pack(f"<{len(value)}f", *value)
+        return 0x44415441, 0x40000000 | len(value), 4, value
+
+    def _blob(self, fields: dict[str, object]) -> bytes:
+        counts = b""
+        for value in fields.values():
+            if isinstance(value, list):
+                counts += struct.pack("<I", len(value))
+            elif isinstance(value, FixtureRecords):
+                counts += struct.pack("<I", value.count)
+        result = counts
+        for value in fields.values():
+            if isinstance(value, FixtureRecords):
+                result += bytes(-len(result) % 4) + value.data
+                continue
+            for entry in value if isinstance(value, list) else [value]:
+                _, _, alignment, data = self._pack(entry)
+                result += bytes(-len(result) % alignment) + data
+        return result
+
+    def build(self, *, variant: int = 5) -> bytes:
+        sections = []
+        for type_name, objects in self._types.items():
+            properties = []
+            for name, value in objects[0][1].items():
+                if isinstance(value, FixtureRecords):
+                    kind, layout = 0x434FD2C5 | 0x80000000, 0x40000004
+                else:
+                    sample = value[0] if isinstance(value, list) else value
+                    kind, layout, _, _ = self._pack(sample)
+                    if isinstance(value, list):
+                        kind |= 0x80000000
+                properties.append((self._string(name), kind, layout))
+            sections.append(
+                create_fixture_section(
+                    self._string(type_name),
+                    tuple(
+                        (token, self._blob(fields), 0, 0)
+                        for token, fields in objects
+                    ),
+                    properties=tuple(properties),
+                    has_streams=False,
+                )
+            )
+        return create_fixture_core(
+            tuple(self._strings),
+            variant=variant,
+            trailing_padding=0 if variant == 1 else 8,
+            body=create_fixture_core_body(*sections),
+        )
+
+
+class FixtureRecords:
+    """An array of records, whose contents are given as bytes."""
+
+    def __init__(self, count: int, data: bytes) -> None:
+        self.count = count
+        self.data = data
+
+
+def create_fixture_grass(*clumps: tuple[object, ...]) -> FixtureRecords:
+    """The nodes of a grass object with all that follows them.
+
+    A clump has a position in steps of 2 cm, a scale of which 64 is 1, an
+    angle of which 255 is a full turn, an up axis and a colour. Behind the
+    clumps are the model 0x77, the distances 60 and 15, and an angle of 45
+    degrees.
+    """
+
+    nodes = bytes(range(16))
+    data = b"".join(struct.pack("<3h2B3bx3Bx", *clump) for clump in clumps)
+    tail = bytearray(92)
+    struct.pack_into("<I", tail, 48, 0x77)
+    struct.pack_into("<2f", tail, 64, 60.0, 15.0)
+    struct.pack_into("<f", tail, 88, 45.0)
+    # The nodes are aligned to 8 bytes, and the fields before them to 4.
+    return FixtureRecords(2, bytes(4) + nodes + data + tail)
+
+
+def create_fixture_menu_core() -> bytes:
+    """A Core without a CoreStream that has four textures of 16 by 8 pixels.
+
+    Two are pictures with a name, 0x201 "level_01" and 0x204 "level_02". One
+    has no name of its own, and one no pixels.
+    """
+
+    core = FixtureCore()
+    for token, name, is_named, pixel_format in (
+        (0x201, "level_01", True, 1),
+        (0x202, "Texture", False, 1),
+        (0x203, "blank", True, 22),
+        (0x204, "level_02", True, 1),
+    ):
+        pixels = bytes((token & 0xFF,)) * 0x80 + bytes(0x80)
+        palette = bytes(
+            value for index in range(256) for value in (index, 7, 9, 255)
+        )
+        core.add(
+            "Texture",
+            token,
+            # Not set, although the pixels are here.
+            General__No_streaming=False,
+            General__Linear_storage=False,
+            General__Parent=0,
+            General__Name=name,
+            General__Name_is_identifier=is_named,
+            Data=bytes(0x10)
+            + struct.pack("<6I", 16, 8, pixel_format, 0, 1, 2)
+            + struct.pack("<2I", 0x100, 0x500)
+            + pixels
+            + bytes(0x10)
+            + palette
+            + bytes(0xF0)
+            + struct.pack("<3I", 1, 0, 2)
+            + struct.pack("<BBHHBBHH", 0, 0, 0, 8, 0, 0, 0, 8)
+            + bytes(8),
+        )
+    return core.build(variant=1)
 
 
 def create_fixture_native_static_mesh_core_stream() -> tuple[bytes, bytes]:

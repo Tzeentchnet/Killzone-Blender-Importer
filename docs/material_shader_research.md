@@ -12,33 +12,45 @@ native-format fact and do not imply that native material export is safe.
 
 ## Current implementation status
 
-Killzone Asset Tools 0.16.0 implements the low-risk subset established by
-this research:
+This document is a snapshot of 2026-10-23. Since then, most of its open questions
+were answered from the executable, and the add-on combines all layers of a Material.
+The maintained descriptions are:
 
-- exact decoding of the observed indexed, alpha-only, RGB, and RGBA texture
-  encodings;
-- host-corrected static and skinned direct UV layers, authored repeat-tile
-  offsets, mixed-axis wrap, and bounded axis-aligned six-float scale/offset
-  transforms;
-- named shader profiles, explicit unimplemented-state metadata, unlit bounded
-  output, and byte-aware native alpha-test comparisons;
-- bounded `WRITE` and V4-8 `ALPHAADD` previews;
-- the HQ Grounds `ALPHAADD + LAYERBUMPDOT3` scalar/light composition; and
-- the diagnostic `MASKEDWRITE + ALPHAADD` foliage cutout;
-- display-gamma evaluation of V4-8 and LAYERBUMPDOT3 products with GS
-  byte-255 saturation (see section 4.5); and
-- two opt-in artist approximations: LAYERBUMPDOT3 scalar layers composed
-  over admitted `WRITE` bases, and a decoded-color fallback for otherwise
-  unresolved Materials (see section 8.3).
+- [Architecture: Material preview architecture](./architecture.md#11-material-preview-architecture)
+  for what the importer does;
+- [Technical reference: Combined layers](./technical-reference.md#combined-layers)
+  for the equations, and
+  [Lights, light areas, and fog areas](./technical-reference.md#lights-light-areas-and-fog-areas)
+  for light and fog.
 
-Static maps and standalone static/skinned models share these material and UV
-policies. Generated environment/reflection coordinates, rotated or sheared
-six-float transforms, AnimatedTexture playback, dynamic GLOW palettes, and
-general destination-dependent multipass composition remain unresolved. The
-maintained summary is in
-[Architecture: Material preview architecture](./architecture.md#11-material-preview-architecture);
-the measured contracts remain in this document and the
-[technical reference](./technical-reference.md#embedded-textures-and-level-materials).
+### Corrections since the snapshot
+
+Where this table and the text below disagree, the table is right. The sections that it
+names have a note.
+
+| Section | What the snapshot says | What is known now |
+|---|---|---|
+| 2, 7.4 | The culling rule is unknown | The byte at `+0x0D` is `culling_mode`: 0 draws both sides, 1 leaves out one side, and 2 the other. It counts only if no layer covers everything (`0x00337F30`). |
+| 3.1 | `+0x0D` is `lighting_mode`, and `+0x18` is `tfx_policy` | `+0x18` is `color_source_mode`, the source of the light: constant, vertex color, light of the object, or a combination |
+| 3.1 | The word after the last layer has no name | It is `General.MaterialType`: what the surface is made of |
+| 4.1 | The words at `+0x00` and `+0x04` of a Texture are `no_streaming` and `linear_storage` | Those two are the bytes at `+0x00` and `+0x01`. `+0x04` is `General.Parent`. |
+| 4.4, 8.5 | The colors of `GLOW_8` textures are unknown | They come from `effects/glow/glow-palette.act` on the disc |
+| 4.5 | Decoded images are imported with their alpha as opacity | They are marked `CHANNEL_PACKED`, because most opaque textures hold 0 or a mask as alpha |
+| 5.2, 8.2 | The order of the six numbers of a transform is unproved | `u' = p0*u + p2*v + p4`, `v' = p1*u + p3*v + p5`, with V pointing down. Turned and sheared transforms are connected. |
+| 5.3 | The time unit and the loop of AnimatedTextures are unknown | Durations are in seconds, and the frames repeat. The speed follows the last frame. |
+| 6.1, 6.3, 8.2 | `LAYERBUMPDOT3` adds 63 or 64 to the texture's alpha | It adds nothing. It multiplies by the texture's alpha divided by 128, and ignores the alpha of the vertex and of the layer. With the 63, baked light was too bright. |
+| 6.2 | How a LightZone is chosen, and its six colors, are unknown | By the middle of the mesh, the priority, and the distance to the edge |
+| 7.1 | Operations that store or use destination alpha cannot be combined | They can, inside one Material: `LIGHTMAPCOLOR` and `PROJECTIVESHADOW` only store their alpha, and three operations use it |
+| 7.2, 8.3 | It is open whether a decoded texture's alpha is compared with the reference or with half of it | With the reference. The console compares half of it with a byte in which 128 is 1.0, and a decoded texture has 255 there. |
+| 8.3 | There is an option **Artist Lightmap Layers** | **Compose Material Layers** replaced it |
+| 8.7 | How the distance becomes fog is unknown | Fog grows evenly from the start to the end distance |
+
+The counts of Materials and layers in this document only cover scenery. With all
+placed objects, the 47 levels use 12,342 Materials with 31,749 layers.
+
+Still open are generated coordinates (selectors 8 to 21), which the importer leaves
+out, and the bloom of the finished picture. KillzoneBevy, a separate project, draws
+selectors 8 to 10.
 
 ## 1. Evidence policy and snapshot
 
@@ -95,10 +107,10 @@ the archives.
 | V4-8 RGB is a vertex diffuse/albedo input on the cubic-light path, not always final prelighting. Its alpha continuation varies. | Verified | Do not globally wire the attribute straight to final color or opacity. |
 | Material operation numbers are engine enums that choose VU/color and GS-state policies; they are not raw `ALPHA` register values. | Verified | Reconstruct an ordered operation, not a generic Principled texture stack. |
 | The common `ALPHAADD` policy is GS source-over, but GS alpha uses `128 == 1.0` and Eevee cannot reproduce all ordering/depth cases. | Verified / host-limited | A bounded source-over preview is valuable, but must remain labeled when state or sorting is missing. |
-| There is no GS back-face-cull state. Killzone may cull before the GS, but the exact game convention is still unknown. | Verified / unknown | Leave Blender back-face culling off unless a mesh family is independently proved. |
+| There is no GS back-face-cull state. Killzone culls before the GS, by the byte at `+0x0D` of the layers. | Verified | Turn on Blender's back-face culling by the same rule. |
 | Conventional per-pixel normal/specular mapping is not evidenced in this path. Lighting arrives at the GS as VU vertex color, texture/lightmap passes, and generated coordinates. | Verified | Principled metallic/specular defaults are artistic, not native. |
 | `GLOW_8`, Material operation `GLOW`, and the framebuffer-alpha post-process glow are related concepts but not proved to be a one-to-one chain. | Verified separation | Preserve glow indices/state; do not invent an emission strength. |
-| RenderZone fog data is known and GS fog blending is known, but the exact world-distance-to-fog-factor function is not. | Partly verified | A Blender volume or depth mix is an approximation and belongs at scene level, not in every material by default. |
+| RenderZone fog data and GS fog blending are known. The fog grows evenly from the start to the end distance. | Verified | A Blender volume or depth mix is an approximation and belongs at scene level, not in every material by default. |
 
 ## 3. Material records, providers, and mesh bindings
 
@@ -118,7 +130,7 @@ layer:
 +0x05  u8[3] zero
 +0x08  u32  0x74                         # runtime HwLayer framing size
 +0x0C  u8   operation
-+0x0D  u8   lighting_mode
++0x0D  u8   culling_mode                 # was lighting_mode
 +0x0E  u8   z_write
 +0x0F  u8   framebuffer_selector
 +0x10  u8   depth_comparison
@@ -128,7 +140,7 @@ layer:
 +0x14  u8   wrap_t
 +0x15  u8   filter_policy
 +0x16  u8   texture_enabled
-+0x18  u8   tfx_policy
++0x18  u8   color_source_mode            # was tfx_policy
 +0x19  u8   alpha_source_mode
 +0x1A  u8   alpha_scalar
 +0x1B  u8   fade_mode
@@ -152,7 +164,7 @@ The 47-level selected corpus contains 29,435 flag-`0x00` and 1,559
 flag-`0x20` layers. It contains no flag-`0x40` layer and no selector-11
 matrix, so those two paths are executable-verified but not exercised by this
 serialized sample. The post-layer Material tail is 8 or 16 bytes; its first
-word remains unnamed.
+word is `General.MaterialType`.
 
 The corresponding runtime structures are different:
 
@@ -225,8 +237,9 @@ layers, but no evidence shows it reordering the surviving passes.
 The prefix parsed by `native_level_material.py:parse_level_textures` is:
 
 ```text
-+0x00  u32  no_streaming
-+0x04  u32  linear_storage
++0x00  u8   no_streaming
++0x01  u8   linear_storage
++0x04  u32  parent
 +0x20  u32  width
 +0x24  u32  height
 +0x28  u32  engine pixel-format enum
@@ -316,6 +329,8 @@ description.
 
 ### 4.4 CSM1 palettes and alpha
 
+> **Out of date.** See [Corrections since the snapshot](#corrections-since-the-snapshot).
+
 All five indexed/plane paths use PSMCT32 CLUT storage, CSM1, CSA 0, and CLD 1.
 For a 256-entry palette:
 
@@ -371,8 +386,8 @@ The GS performs fixed-point channel arithmetic. Therefore:
   an accidental sRGB conversion.
 
 The current importer marks `ALPHA_*` images Non-Color and other decoded
-images sRGB. That is sensible for an art preview but is not a byte-exact GS
-mode.
+images sRGB, and all of them `CHANNEL_PACKED`. The nodes for combined layers turn
+sRGB colors back into display-encoded values before they calculate.
 
 Because the GS multiplies display-encoded bytes while Blender's sRGB image
 output is linear light, a GS product `tex * f` (for V4-8 `f = vertex/128` or
@@ -447,12 +462,15 @@ u' = p0*u + p4
 v' = p3*v + p5
 ```
 
-The importer applies that scale/offset in source UV space and then performs
-the host V conversion. Rotated or sheared records, such as Mountain Pass
-Material `0x00564AF0`, remain preserved and unconnected because their complete
-multiplication convention is still unresolved.
+The full form is `u' = p0*u + p2*v + p4` and `v' = p1*u + p3*v + p5`. With it, the two
+axes of a texture are closer to a right angle on 806 of 939 tested layers, and with
+the other order on 62. The importer applies it in source UV space and then performs
+the host V conversion, also for rotated or sheared records such as Mountain Pass
+Material `0x00564AF0`.
 
 ### 5.3 Texture animation
+
+> **Out of date.** See [Corrections since the snapshot](#corrections-since-the-snapshot).
 
 The current material graph stores all frame tokens/durations as JSON but
 shows only frame zero. A future implementation should not animate the
@@ -469,6 +487,8 @@ Those objects select texture frames; coordinate animation remains unproved.
 ## 6. Vertex color and lighting
 
 ### 6.1 V4-8 semantics
+
+> **Out of date.** See [Corrections since the snapshot](#corrections-since-the-snapshot).
 
 Static opcode `0x6E` and the equivalent skinned stream provide unsigned RGBA
 bytes. Attribute bit `0x10` in the static mesh record predicts the stream.
@@ -501,6 +521,8 @@ Never wire V4-8 alpha globally without proving the active VU continuation.
 
 ### 6.2 Prelight, dynamic light, and zones
 
+> **Out of date.** See [Corrections since the snapshot](#corrections-since-the-snapshot).
+
 `RegularStaticMeshResource` declares reflected properties for
 `Lighting.Prelit`, receiving/casting dynamic shadows, casting static shadows,
 and lightmap density. The level import currently does not expose their
@@ -523,6 +545,8 @@ Practical Blender policy:
   material color. Lighting mode 1 occurs both with and without V4-8.
 
 ### 6.3 Specular and normal-map claims
+
+> **Out of date.** See [Corrections since the snapshot](#corrections-since-the-snapshot).
 
 The captured GS path receives finished vertex color, texture coordinates, and
 material passes. It has no per-pixel source normal/light-vector stream from
@@ -619,9 +643,9 @@ runtime AREF = serialized alpha_reference >> 1
 ```
 
 The comparison is against the reconstructed post-texture source alpha byte,
-not necessarily raw image alpha. In a normalized raw graph, compare against
-`AREF / 255`. EQUAL/NOTEQUAL need byte quantization before comparison to
-avoid floating-point near-equality. The executable Material path emits
+not necessarily raw image alpha. In that byte 128 is 1.0. A graph in which 255 is 1.0
+compares with the serialized reference, not with half of it. EQUAL/NOTEQUAL need
+byte quantization before comparison to avoid floating-point near-equality. The executable Material path emits
 `AFAIL = KEEP`: a failed alpha test writes neither framebuffer nor depth.
 Other GS packet producers can still select the remaining AFAIL modes.
 
@@ -679,6 +703,8 @@ nonzero filter policies to “Linear” loses mip behavior.
 
 ### 7.4 Culling and winding
 
+> **Out of date.** See [Corrections since the snapshot](#corrections-since-the-snapshot).
+
 The PS2 GS exposes primitive, depth, alpha, texture, fog, and framebuffer
 state but no back-face-cull register. PCSX2's D3D11 GS device creates its
 rasterizer with `D3D11_CULL_NONE`
@@ -714,6 +740,8 @@ be an optional validation mode, not the default conversion of every
 multi-layer Material.
 
 ### 8.2 Verified diagnostic families
+
+> **Out of date.** See [Corrections since the snapshot](#corrections-since-the-snapshot).
 
 **Street2 graffiti, Material `0x01F7E8D4`.** One `INDEX_8` texture
 `0x01F70942`, UV0, operation 5 `ALPHAADD`, Z-write off, GEQUAL, alpha test
@@ -821,6 +849,8 @@ hard-code the captured all-MODULATE state.
 
 ### 8.3 Lightmaps and detail
 
+> **Out of date.** See [Corrections since the snapshot](#corrections-since-the-snapshot).
+
 UV1 is frequently suitable for a baked map or mask, but selector and operation
 must decide the role. `LIGHTMAPCOLOR*`/`LIGHTMAPINTENSITY*` have proved GS
 blend policies; their names alone do not prove that the provider is a static
@@ -870,6 +900,8 @@ reflection. Do not automatically raise Principled Metallic or Specular.
 
 ### 8.5 Glow and emissive appearance
 
+> **Out of date.** See [Corrections since the snapshot](#corrections-since-the-snapshot).
+
 The game post-process uses framebuffer alpha as a glow mask, applies a palette,
 downsamples/blurs it through 15 taps, and additively composites a 128x112
 result. That is distinct from Material operation 15 and from a serialized
@@ -899,6 +931,8 @@ global shortcut saying “all decals blend, depth-test, and disable depth
 write”; those choices remain layer state.
 
 ### 8.7 RenderZone and GS fog
+
+> **Out of date.** See [Corrections since the snapshot](#corrections-since-the-snapshot).
 
 The 93 RenderZones use:
 
@@ -1019,6 +1053,8 @@ drops native passes.
 
 ## 10. Current importer gap trace
 
+> **Out of date.** See [Corrections since the snapshot](#corrections-since-the-snapshot).
+
 | Current location | What is already correct | Gap affecting material fidelity |
 |---|---|---|
 | `core\native_level_material.py:NativeLevelTexture`, `NativeMaterialLayer`, `parse_level_textures`, `parse_animated_textures`, `parse_selected_materials` | Strict framing, logical token resolution, variable layer records, all known fields, optional payloads, raw bytes | Semantic runtime branches, persistent GS state, and zone/light resources remain outside this parser |
@@ -1040,6 +1076,8 @@ and Emission Strength `0.35`, and the map fallback material's Metallic `0.08`,
 are host choices. They must not be cited as decoded Killzone parameters.
 
 ## 11. Implementation status and prioritized remaining plan
+
+> **Out of date.** See [Corrections since the snapshot](#corrections-since-the-snapshot).
 
 ### P0 — exact, low-risk foundations
 
@@ -1204,6 +1242,8 @@ Acceptance should proceed in layers:
 6. view-dependent coordinates, lighting, fog, and post-process.
 
 ## 13. Remaining unknowns
+
+> **Out of date.** See [Corrections since the snapshot](#corrections-since-the-snapshot).
 
 The following must stay explicit in imported data and UI:
 

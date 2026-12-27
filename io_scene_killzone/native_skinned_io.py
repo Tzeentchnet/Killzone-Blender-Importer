@@ -7,22 +7,25 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import bpy
-from mathutils import Matrix, Vector
+from mathutils import Matrix
 
 from .core.native_skinned_model import (
     NativeSkinnedModel,
-    NativeSkinnedResourceNode,
     load_native_skinned_model,
 )
 from .native_level_io import (
-    _build_resource_mesh,
-    _object_matrix,
     NativeMaterialPreviewOptions,
     create_native_materials,
     enable_bounded_native_material_previews,
     set_native_import_provenance,
 )
-from .native_blender_data import build_native_mesh, set_attribute_values
+from .native_model_meshes import (
+    build_skinned_mesh,
+    build_static_mesh,
+    native_inverse_bind_matrix,
+    native_object_matrix,
+    native_rest_matrix,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,22 +40,6 @@ class NativeSkinnedImportResult:
     native_material_count: int
     decoded_image_count: int
     preview_counts: dict[str, int]
-
-
-def native_inverse_bind_matrix(values: tuple[float, ...]) -> Matrix:
-    source_row_matrix = Matrix(
-        (
-            (values[0], values[1], values[2], 0.0),
-            (values[3], values[4], values[5], 0.0),
-            (values[6], values[7], values[8], 0.0),
-            (values[9], values[10], values[11], 1.0),
-        )
-    )
-    return source_row_matrix.transposed()
-
-
-def native_rest_matrix(values: tuple[float, ...]) -> Matrix:
-    return native_inverse_bind_matrix(values).inverted()
 
 
 def _bone_display_matrix(rest: Matrix) -> Matrix:
@@ -212,92 +199,6 @@ def _create_armature(
     return armature_object, tuple(bone_names), rest_matrices
 
 
-def _build_skinned_mesh(
-    node: NativeSkinnedResourceNode,
-    rest_matrices: tuple[Matrix, ...],
-    materials_by_token: dict[int, bpy.types.Material],
-    fallback_material: bpy.types.Material,
-) -> tuple[bpy.types.Mesh, tuple[int, ...], int]:
-    resource = node.regular
-    if resource is None:
-        raise ValueError("Only selected regular skinned leaves can create meshes")
-
-    positions: list[tuple[float, float, float]] = []
-    normals: list[tuple[float, float, float]] = []
-    bone_indices: list[int] = []
-    controls: list[int] = []
-    adc_values: list[bool] = []
-    colors: list[tuple[int, int, int, int] | None] = []
-    coordinates: list[tuple[tuple[float, float], ...]] = []
-    triangles: list[tuple[int, int, int]] = []
-    material_ids: list[int] = []
-
-    for packet in resource.packets:
-        base = len(positions)
-        for vertex in packet.vertices:
-            rest = rest_matrices[vertex.bone_index]
-            position = rest @ Vector(vertex.local_position)
-            normal = rest.to_3x3() @ Vector(vertex.local_normal)
-            if normal.length_squared == 0.0:
-                raise ValueError("Decoded skinned vertex has a zero rest normal")
-            normal.normalize()
-            positions.append(tuple(position))
-            normals.append(tuple(normal))
-            bone_indices.append(vertex.bone_index)
-            controls.append(vertex.source_control)
-            adc_values.append(vertex.adc)
-            colors.append(vertex.color)
-            coordinates.append(vertex.coordinates)
-        material_id = resource.records[
-            packet.mesh_record_index
-        ].material_id
-        triangles.extend(
-            (base + first, base + second, base + third)
-            for first, second, third in packet.triangles
-        )
-        material_ids.extend((material_id,) * len(packet.triangles))
-
-    if len(triangles) != resource.triangle_count:
-        raise ValueError(
-            "Blender skinned mesh triangle count disagrees with source"
-        )
-    mesh, winding_corrections, uv_count = build_native_mesh(
-        f"Skinned 0x{node.object_id:08X} "
-        f"[{node.key.section_offset:06X}:{node.key.object_index}]",
-        positions=positions,
-        normals=normals,
-        triangles=triangles,
-        material_ids=material_ids,
-        materials_by_token=materials_by_token,
-        fallback_material=fallback_material,
-        coordinates=coordinates,
-        colors=colors,
-    )
-    set_attribute_values(
-        mesh, "killzone_bone_index", "INT", "POINT", bone_indices
-    )
-    set_attribute_values(
-        mesh, "killzone_source_control", "INT", "POINT", controls
-    )
-    set_attribute_values(mesh, "killzone_adc", "BOOLEAN", "POINT", adc_values)
-
-    mesh["killzone_object_id"] = f"0x{node.object_id:08X}"
-    mesh["killzone_section_offset"] = node.key.section_offset
-    mesh["killzone_object_index"] = node.key.object_index
-    mesh["killzone_packet_count"] = len(resource.packets)
-    mesh["killzone_triangle_count"] = resource.triangle_count
-    mesh["killzone_vertex_count"] = len(positions)
-    mesh["killzone_uv_layer_count"] = uv_count
-    mesh["killzone_winding_corrections"] = winding_corrections
-    mesh["killzone_weight_model"] = "single rigid influence, weight 1.0"
-    mesh["killzone_unweighted_vertex_count"] = 0
-    mesh["killzone_out_of_range_bone_count"] = 0
-    mesh["killzone_packet_shapes"] = str(
-        sorted({packet.tail_opcodes for packet in resource.packets})
-    )
-    return mesh, tuple(bone_indices), winding_corrections
-
-
 def import_native_skinned_model_data(
     context: bpy.types.Context,
     model: NativeSkinnedModel,
@@ -369,18 +270,21 @@ def import_native_skinned_model_data(
     winding_corrections = 0
     for part_index, key in enumerate(model.selected_leaf_keys):
         node = resources_by_key[key]
-        mesh, bone_indices, corrections = _build_skinned_mesh(
+        mesh, bone_indices, corrections = build_skinned_mesh(
             node,
             rest_matrices,
             materials_by_token,
             fallback_material,
         )
         winding_corrections += corrections
+        is_head = key in model.head_leaf_keys
         obj = bpy.data.objects.new(
-            f"Part {part_index:02d} 0x{node.object_id:08X}",
+            f"{'Head' if is_head else 'Part'} {part_index:02d} "
+            f"0x{node.object_id:08X}",
             mesh,
         )
         mesh_collection.objects.link(obj)
+        obj["killzone_is_head"] = is_head
         obj["killzone_part_index"] = part_index
         obj["killzone_resource_token"] = f"0x{node.object_id:08X}"
         obj["killzone_skeleton_token"] = (
@@ -409,11 +313,12 @@ def import_native_skinned_model_data(
         mesh_objects.append(obj)
 
     for part in model.linked_parts:
+        is_head = part.link_key in model.head_leaf_keys
         # The link's row-vector local matrix places the static mesh in its
         # bone's space; one full-weight group then keeps it rigid, exactly
         # like the regular skinned parts.
         rest = rest_matrices[part.bone_index]
-        placement = rest @ _object_matrix(part.local_matrix)
+        placement = rest @ native_object_matrix(part.local_matrix)
         # Retail world Skeletons store gun_bone with a 1/20 inverse-bind
         # scale, but live bone matrices are unit scale. Start from that unit
         # scale so an unanimated weapon has the size its Actions give it.
@@ -421,7 +326,7 @@ def import_native_skinned_model_data(
         pose_bone = armature_object.pose.bones[bone_names[part.bone_index]]
         pose_bone.scale = tuple(1.0 / value for value in rest_scale)
         for leaf in part.leaves:
-            mesh, corrections = _build_resource_mesh(
+            mesh, corrections = build_static_mesh(
                 leaf,
                 materials_by_token,
                 fallback_material,
@@ -430,10 +335,12 @@ def import_native_skinned_model_data(
             winding_corrections += corrections
             part_index = len(mesh_objects)
             obj = bpy.data.objects.new(
-                f"Part {part_index:02d} 0x{leaf.object_id:08X}",
+                f"{'Head' if is_head else 'Part'} {part_index:02d} "
+                f"0x{leaf.object_id:08X}",
                 mesh,
             )
             mesh_collection.objects.link(obj)
+            obj["killzone_is_head"] = is_head
             obj["killzone_part_index"] = part_index
             obj["killzone_resource_token"] = f"0x{leaf.object_id:08X}"
             obj["killzone_skeleton_token"] = (
@@ -461,7 +368,7 @@ def import_native_skinned_model_data(
         mesh_objects,
         include_write=True,
         include_color_diagnostics=True,
-        artist_lightmap_layers=options.artist_lightmap_layers,
+        compose_layers=options.compose_layers,
         artist_fallback=options.artist_fallback,
     )
     root_collection["killzone_native_material_count"] = len(

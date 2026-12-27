@@ -47,12 +47,40 @@ _PIXEL_FORMATS = {
 }
 _INDEXED_COLOR_FORMATS = {0, 1}
 NATIVE_GS_COLOR_ONE = 128
-NATIVE_LAYERBUMPDOT3_V4_8_ALPHA = 127
-NATIVE_LAYERBUMPDOT3_FRAGMENT_ALPHA = (
-    NATIVE_LAYERBUMPDOT3_V4_8_ALPHA // 2
-)
 NATIVE_MASKEDWRITE_DECODED_ALPHA_CUTOFF = 204
 NATIVE_TEXTURE_PIXELS_DEFERRED = "pixels-deferred-until-selected"
+
+
+# ``General.MaterialType`` of a material. The names are from
+# ``custom.materialeffects.core``, which says how each sounds and what a bullet
+# leaves on it.
+NATIVE_SURFACE_NAMES = {
+    0: "Default",
+    1: "Concrete",
+    6: "MetalHard",
+    7: "MetalSoft",
+    8: "MetalHollow",
+    9: "MetalGrate",
+    10: "Fence",
+    11: "Grating",
+    12: "BarbedWire",
+    27: "Wood",
+    30: "Rock",
+    31: "Dirt",
+    32: "Sand",
+    33: "Mud",
+    40: "WaterShallow",
+    41: "WaterDeep",
+    50: "Plastic",
+    51: "BulletProofGlass",
+    55: "Tiles",
+    56: "Glass",
+    57: "MetalNoDecals",
+    60: "Flesh",
+    61: "FP_Flesh",
+    69: "Ice",
+    70: "Snow",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +106,7 @@ class NativeLevelTexture:
     object_id: int
     no_streaming: int
     linear_storage: int
+    parent_token: int
     width: int
     height: int
     pixel_format: int
@@ -115,6 +144,9 @@ class NativeAnimatedTexture:
     key: NativeObjectKey
     object_id: int
     frames: tuple[NativeAnimatedTextureFrame, ...]
+    # The game shows the frame at (seconds since the start of the level times
+    # this) modulo the sum of the durations.
+    speed: float
     opaque_header: bytes
     opaque_tail: bytes
 
@@ -127,7 +159,7 @@ class NativeMaterialLayer:
     resource_key: NativeObjectKey | None
     flags: int
     operation: int
-    lighting_mode: int
+    culling_mode: int
     z_write: int
     framebuffer_selector: int
     depth_comparison: int
@@ -137,7 +169,7 @@ class NativeMaterialLayer:
     wrap_t: int
     filter_policy: int
     texture_enabled: int
-    tfx_policy: int
+    color_source_mode: int
     alpha_source_mode: int
     alpha_scalar: int
     fade_mode: int
@@ -158,8 +190,16 @@ class NativeMaterial:
     key: NativeObjectKey
     object_id: int
     layers: tuple[NativeMaterialLayer, ...]
+    # What the surface is made of; see ``NATIVE_SURFACE_NAMES``.
+    surface: int
     opaque_header: bytes
     opaque_trailer: bytes
+
+    @property
+    def surface_name(self) -> str:
+        """Empty for the numbers that the game gives no name."""
+
+        return NATIVE_SURFACE_NAMES.get(self.surface, "")
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,93 +208,6 @@ class NativeLevelMaterialPlan:
     instance_material_tokens: tuple[int, ...]
     direct_texture_tokens: tuple[int, ...]
     instance_texture_tokens: tuple[int, ...]
-
-
-def supports_bounded_native_layerbumpdot3_preview(
-    layers: Iterable[NativeMaterialLayer],
-    textures_by_token: Mapping[int, NativeLevelTexture],
-) -> bool:
-    material_layers = tuple(layers)
-    if len(material_layers) != 2:
-        return False
-    base, detail = material_layers
-    if base.lighting_mode not in (0, 1):
-        return False
-
-    def supports_common_state(
-        layer: NativeMaterialLayer,
-        *,
-        index: int,
-        framebuffer_selector: int,
-    ) -> bool:
-        return (
-            layer.index == index
-            and layer.kind == "texture"
-            and layer.resource_token != 0
-            and layer.flags == 0
-            and layer.lighting_mode == base.lighting_mode
-            and layer.z_write == 1
-            and layer.framebuffer_selector == framebuffer_selector
-            and layer.depth_comparison == 3
-            and layer.alpha_test == 7
-            and layer.alpha_reference == 0
-            and layer.filter_policy == 4
-            and layer.texture_enabled == 1
-            and layer.alpha_source_mode == 0
-            and layer.alpha_scalar == 255
-            and layer.fade_mode == 0
-            and layer.fade_values == (0.0, 0.5, 0.5, 1.0)
-            and layer.matrix_4x4 is None
-            and layer.transform_6f is None
-            and not layer.uses_default_transform
-            and layer.directional_vector == (1.0, 0.0, 0.0)
-            and layer.vu_features == (False, False)
-            and layer.palette_policy == "normal"
-            and layer.raw_optional_payload == b""
-        )
-
-    if not (
-        supports_common_state(
-            base,
-            index=0,
-            framebuffer_selector=1,
-        )
-        and base.operation == 5
-        and base.wrap_s == 0
-        and base.wrap_t == 0
-        and base.tfx_policy == 1
-        and base.coordinate_selector == 0
-        and supports_common_state(
-            detail,
-            index=1,
-            framebuffer_selector=0,
-        )
-        and detail.operation == 18
-        and detail.wrap_s == 1
-        and detail.wrap_t == 1
-        and detail.tfx_policy == 3
-        and detail.coordinate_selector == 1
-    ):
-        return False
-
-    base_texture = textures_by_token.get(base.resource_token)
-    detail_texture = textures_by_token.get(detail.resource_token)
-    if base_texture is None or detail_texture is None:
-        return False
-    expected_base_status = {
-        0: "decoded-index4-two-bank",
-        1: "decoded-index8-csm1",
-    }.get(base_texture.pixel_format)
-    return (
-        expected_base_status is not None
-        and base_texture.pixel_format_name in ("INDEX_4", "INDEX_8")
-        and base_texture.decode_status == expected_base_status
-        and base_texture.base_rgba is not None
-        and detail_texture.pixel_format == 3
-        and detail_texture.pixel_format_name == "ALPHA_8"
-        and detail_texture.decode_status == "decoded-alpha8-two-bank"
-        and detail_texture.base_rgba is not None
-    )
 
 
 def supports_diagnostic_native_maskedwrite_alphaadd_preview(
@@ -302,35 +255,6 @@ def supports_diagnostic_native_maskedwrite_alphaadd_preview(
         and texture.pixel_format_name
         in ("INDEX_4", "INDEX_8", "RGBA_8888")
         and texture.base_rgba is not None
-    )
-
-
-def native_layerbumpdot3_source_alpha_byte(texture_alpha: int) -> int:
-    if type(texture_alpha) is not int or not 0 <= texture_alpha <= 0xFF:
-        raise ValueError("Texture alpha must be a byte")
-    return min(
-        texture_alpha + NATIVE_LAYERBUMPDOT3_FRAGMENT_ALPHA,
-        0xFF,
-    )
-
-
-def native_layerbumpdot3_multiplier(texture_alpha: int) -> float:
-    return (
-        native_layerbumpdot3_source_alpha_byte(texture_alpha)
-        / NATIVE_GS_COLOR_ONE
-    )
-
-
-def native_layerbumpdot3_blend_byte(
-    destination: int,
-    texture_alpha: int,
-) -> int:
-    if type(destination) is not int or not 0 <= destination <= 0xFF:
-        raise ValueError("Destination color must be a byte")
-    source_alpha = native_layerbumpdot3_source_alpha_byte(texture_alpha)
-    return min(
-        (destination * source_alpha) >> 7,
-        0xFF,
     )
 
 
@@ -477,6 +401,7 @@ def _decode_base_rgba(
     palette_payload: bytes,
     decode_pixels: bool = True,
     include_complement: bool = True,
+    glow_palette: bytes = b"",
 ) -> tuple[
     str,
     bytes | None,
@@ -562,10 +487,12 @@ def _decode_base_rgba(
         if not decode_pixels:
             return NATIVE_TEXTURE_PIXELS_DEFERRED, None, None, None
         linear_indices = unswizzle_psmt8(base_plane, width, height)
+        if not glow_palette:
+            return "decoded-glow8-without-palette", linear_indices, None, None
         return (
-            "decoded-glow8-indices-dynamic-palette",
+            "decoded-glow8-game-palette",
             linear_indices,
-            None,
+            _decode_linear_palette(linear_indices, glow_palette),
             None,
         )
     if pixel_format == 22:
@@ -711,13 +638,16 @@ def _parse_texture(
         _CHUNK_SIZES_OFFSET,
         f"Texture 0x{obj.object_id:08X} header",
     )
-    no_streaming, linear_storage = struct.unpack_from("<2I", obj.blob, 0)
+    no_streaming, linear_storage, parent_token = struct.unpack_from(
+        "<2B2xI", obj.blob, 0
+    )
     width, height, pixel_format, reserved, mip_count, chunk_count = (
         _TEXTURE_INFO.unpack_from(obj.blob, _TEXTURE_INFO_OFFSET)
     )
     if linear_storage != 0:
         raise CoreFormatError(
-            f"Texture 0x{obj.object_id:08X} linear-storage flag is non-zero"
+            f"Texture 0x{obj.object_id:08X} is stored in plain order, which "
+            "no known texture is"
         )
     if reserved != 0:
         raise CoreFormatError(
@@ -752,13 +682,8 @@ def _parse_texture(
     payload, palette_word_offset, inline_payload = _texture_payload(
         obj, corestream_data, chunk_sizes
     )
-    if inline_payload:
-        if no_streaming != 1:
-            raise CoreFormatError(
-                f"Texture 0x{obj.object_id:08X} inline payload is not "
-                "marked no-streaming"
-            )
-    elif no_streaming != 0:
+    # Files without a CoreStream hold the pixels whatever the flag says.
+    if not inline_payload and no_streaming != 0:
         raise CoreFormatError(
             f"Texture 0x{obj.object_id:08X} streamed payload is marked "
             "no-streaming"
@@ -813,6 +738,7 @@ def _parse_texture(
             object_id=obj.object_id,
             no_streaming=no_streaming,
             linear_storage=linear_storage,
+            parent_token=parent_token,
             width=width,
             height=height,
             pixel_format=pixel_format,
@@ -944,6 +870,7 @@ def _parse_texture(
         object_id=obj.object_id,
         no_streaming=no_streaming,
         linear_storage=linear_storage,
+        parent_token=parent_token,
         width=width,
         height=height,
         pixel_format=pixel_format,
@@ -974,11 +901,14 @@ def decode_level_texture_pixels(
     texture: NativeLevelTexture,
     *,
     include_complement: bool = True,
+    glow_palette: bytes = b"",
 ) -> NativeLevelTexture:
     """Return ``texture`` with its base-mip pixels decoded.
 
     Parsing can defer the pixel work because a level Core carries far more
-    Texture objects than its selected Materials reference.
+    Texture objects than its selected Materials reference. ``glow_palette``
+    has the colours of ``GLOW_8`` textures; without it, only their indices
+    are decoded.
     """
 
     if texture.pixel_format == 22:
@@ -1002,6 +932,7 @@ def decode_level_texture_pixels(
         base_plane=texture_base_payload(texture),
         palette_payload=texture.palette_payload,
         include_complement=include_complement,
+        glow_palette=glow_palette,
     )
     return replace(
         texture,
@@ -1016,6 +947,8 @@ def decode_selected_level_textures(
     logical_textures: Iterable[NativeLevelTexture],
     selected_tokens: Iterable[int],
     complement_tokens: Iterable[int] = (),
+    *,
+    glow_palette: bytes = b"",
 ) -> tuple[NativeLevelTexture, ...]:
     """Decode only the selected logical textures.
 
@@ -1029,6 +962,7 @@ def decode_selected_level_textures(
         decode_level_texture_pixels(
             texture,
             include_complement=texture.object_id in complement,
+            glow_palette=glow_palette,
         )
         if texture.object_id in selected
         else texture
@@ -1172,13 +1106,25 @@ def parse_animated_textures(
             _ANIMATED_FRAMES_OFFSET
             + frame_count * _ANIMATED_FRAME_SIZE
         )
+        _require_range(
+            obj.blob,
+            frame_end,
+            4,
+            f"AnimatedTexture 0x{obj.object_id:08X} speed",
+        )
+        (speed,) = struct.unpack_from("<f", obj.blob, frame_end)
+        if not math.isfinite(speed):
+            raise CoreFormatError(
+                f"AnimatedTexture 0x{obj.object_id:08X} has an invalid speed"
+            )
         animations.append(
             NativeAnimatedTexture(
                 key=obj.key,
                 object_id=obj.object_id,
                 frames=tuple(frames),
                 opaque_header=obj.blob[4:_ANIMATED_FRAMES_OFFSET],
-                opaque_tail=obj.blob[frame_end:],
+                speed=speed,
+                opaque_tail=obj.blob[frame_end + 4 :],
             )
         )
     _unique_by_token(animations, "AnimatedTexture")
@@ -1358,7 +1304,7 @@ def parse_selected_materials(
                     resource_key=resource_key,
                     flags=flags,
                     operation=operation,
-                    lighting_mode=raw_record[0x0D],
+                    culling_mode=raw_record[0x0D],
                     z_write=raw_record[0x0E],
                     framebuffer_selector=raw_record[0x0F],
                     depth_comparison=raw_record[0x10],
@@ -1368,7 +1314,7 @@ def parse_selected_materials(
                     wrap_t=raw_record[0x14],
                     filter_policy=raw_record[0x15],
                     texture_enabled=raw_record[0x16],
-                    tfx_policy=raw_record[0x18],
+                    color_source_mode=raw_record[0x18],
                     alpha_source_mode=raw_record[0x19],
                     alpha_scalar=alpha_scalar,
                     fade_mode=fade_mode,
@@ -1399,7 +1345,8 @@ def parse_selected_materials(
                 object_id=obj.object_id,
                 layers=tuple(layers),
                 opaque_header=obj.blob[4:_MATERIAL_LAYERS_OFFSET],
-                opaque_trailer=opaque_trailer,
+                surface=_U32.unpack_from(opaque_trailer, 0)[0],
+                opaque_trailer=opaque_trailer[4:],
             )
         )
     return tuple(materials)
@@ -1497,6 +1444,8 @@ def parse_selected_material_set(
     corestream_data: bytes,
     direct_material_tokens: Iterable[int],
     instance_material_tokens: Iterable[int] = (),
+    *,
+    glow_palette: bytes = b"",
 ) -> NativeSelectedMaterialSet:
     """Parse selected Materials and decode only the textures they sample."""
 
@@ -1530,6 +1479,7 @@ def parse_selected_material_set(
             materials,
             animated_textures,
         ),
+        glow_palette=glow_palette,
     )
     return NativeSelectedMaterialSet(
         textures=textures,

@@ -26,9 +26,13 @@ from io_scene_killzone.core.native_animation_resource import (
     parse_native_animation_library,
     sample_native_animation_pose,
 )
-from io_scene_killzone.core.native_level import CORE_STREAM_MAGIC
+from io_scene_killzone.core.native_core_sections import CORE_STREAM_MAGIC
 from io_scene_killzone.core.native_skeleton import parse_native_skeleton
-from tests.support import create_fixture_core
+from tests.support import (
+    create_fixture_core,
+    create_fixture_core_body,
+    create_fixture_section,
+)
 from tests.test_native_skinned import _make_skeleton_blob
 
 
@@ -183,60 +187,6 @@ def _fixed_axis_rotation_payload(
     return bytes((descriptor,)) + axis + metadata + bitstream
 
 
-def _bone_map_section(
-    *,
-    type_index: int,
-    object_id: int,
-    blob: bytes,
-) -> bytes:
-    directory_end = 0x1C + 0x18
-    data_offset = ((directory_end + 4 + 0x0F) & ~0x0F) - 4
-    return (
-        struct.pack("<5I", data_offset, type_index, 1, 0, 0)
-        + struct.pack("<2I", 1, 0)
-        + struct.pack(
-            "<6I",
-            len(blob),
-            object_id,
-            0x10,
-            0x20,
-            0x30,
-            0x40,
-        )
-        + bytes(data_offset - directory_end)
-        + bytes(4)
-        + blob
-    )
-
-
-def _expanded_section(
-    *,
-    type_index: int,
-    object_id: int,
-    blob: bytes,
-    stream_offset: int = 0,
-    stream_size: int = 0,
-) -> bytes:
-    data_offset = 0x1C + 0x20
-    return (
-        struct.pack("<5I", data_offset, type_index, 1, 0, 0)
-        + struct.pack("<2I", 1, 1)
-        + struct.pack(
-            "<8I",
-            len(blob),
-            object_id,
-            0x11,
-            0x22,
-            0x33,
-            0x44,
-            stream_offset,
-            stream_size,
-        )
-        + bytes(4)
-        + blob
-    )
-
-
 def _animation_library_fixture(
     *,
     streamed: bool = False,
@@ -294,19 +244,15 @@ def _animation_library_fixture(
     clip_blob = clip_header if streamed else clip_header + packed
     stream_offset = 0x40 if streamed else inline_stream_anchor
     stream_size = len(packed) if streamed else inline_stream_size
-    body = (
-        _bone_map_section(
-            type_index=0,
-            object_id=bone_map_token,
-            blob=bone_map_blob,
-        )
-        + _expanded_section(
-            type_index=1,
-            object_id=0xA000,
-            blob=clip_blob,
-            stream_offset=stream_offset,
-            stream_size=stream_size,
-        )
+    body = create_fixture_core_body(
+        create_fixture_section(
+            0,
+            ((bone_map_token, bone_map_blob, 0, 0),),
+            has_streams=False,
+        ),
+        create_fixture_section(
+            1, ((0xA000, clip_blob, stream_offset, stream_size),)
+        ),
     )
     return (
         create_fixture_core(

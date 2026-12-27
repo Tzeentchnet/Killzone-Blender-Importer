@@ -15,6 +15,17 @@ known unknowns, see the
 
 ## Highlights
 
+- **Levels look like the game (next version)** — all texture layers of a
+  material are combined with the game's own blend equations, together with its
+  baked light, light areas, vertex colors, and blend weights. A button shows
+  the fog and the sky of any viewpoint.
+- **Everything that a level places (next version)** — pickups, destructible
+  and animated objects, control points, flags, sensors, lights, the sky, and
+  grass are at their places. Nothing piles up at the world origin any more.
+- **Characters with heads, and the main menu (next version)** — characters
+  are listed by name and come with their head. The four menu characters and
+  137 menu pictures can be imported, and the loading screens have their right
+  colors.
 - **Weapon models (0.16.0)** — the scan now lists the weapons in
   `allweapons.default.core` by name, in 1st-person and world versions. Weapon
   meshes attached to a single bone follow that bone's animation.
@@ -46,15 +57,12 @@ known unknowns, see the
   Blender's V-up convention, preserve authored repeat-tile offsets and dual
   UV layers, and apply verified axis-aligned material scale/offset transforms
   used by texture atlases.
-- **Map prop instancing** — reconstruct direct world geometry plus authored
-  `StaticMeshInstance` and `CollisionMeshInstance` visual occurrences. Every
-  placement becomes a distinct Blender object with its serialized transform,
-  while repeated props safely share immutable mesh datablocks.
-- **Additional texture and material formats** — decode the proven
-  `INDEX_4`, `INDEX_8`, `ALPHA_4`, `ALPHA_8`, `RGBA_8888`, and `RGB_888`
-  texture encodings and build bounded previews for `WRITE`, vertex-modulated
-  `ALPHAADD`, `ALPHAADD + LAYERBUMPDOT3`, and
-  `MASKEDWRITE + ALPHAADD` material families.
+- **Map prop instancing** — every placement of a `StaticMeshInstance`,
+  `CollisionMeshInstance`, or other placed object becomes a distinct Blender
+  object with its serialized transform, while repeated props safely share
+  immutable mesh datablocks.
+- **All texture formats in use** — `INDEX_4`, `INDEX_8`, `ALPHA_4`,
+  `ALPHA_8`, `RGBA_8888`, `RGB_888`, and `GLOW_8`.
 - Cache importable native assets from an authorized ISO or DAT directory.
 - Import naturally ordered maps with optional packed textures.
 - Import standalone static props and skinned models with Skeletons.
@@ -67,8 +75,8 @@ known unknowns, see the
   vertex assignments, materials, and decoded textures.
 - Decode variant-5 animation banks and bake clips as persistent Blender 5.2
   slotted Actions.
-- Represent unresolved materials, palettes, transforms, and runtime-only
-  systems explicitly instead of inventing conversions.
+- Represent unresolved material layers, transforms, and runtime-only systems
+  explicitly instead of inventing conversions.
 - Validate parsers with pure-Python tests and an actual headless Blender smoke
   test.
 
@@ -107,15 +115,19 @@ bounded visible material previews:
 | Killzone Asset Bundle import/export | Implemented; UI temporarily hidden |
 | Static meshes, normals, UVs, colors, and material slots | Supported, including dual UVs, repeat offsets, and host-corrected V orientation |
 | ISO/container discovery and catalog reporting | Read-only |
-| Native background and embedded textures | Proven indexed, alpha, RGB, and RGBA encodings; read-only |
-| Native static level geometry | Experimental default-LOD graph with direct and instanced occurrences |
-| Native skinned characters and Skeletons | Experimental standalone import |
+| Native background, menu, and embedded textures | All encodings in use, including glow; read-only |
+| Native static level geometry | Experimental default-LOD graph, with every model where an object of the level puts it |
+| Pickups, destructible, animated, and other placed objects | Imported at their places, in the state in which the level starts; other states are in a hidden collection |
+| Grass | Imported as instances, without wind |
+| Lights, light areas, fog areas, and sky | Imported; the light is part of the materials |
+| Native skinned characters and Skeletons | Experimental standalone import, including heads |
 | Native weapon models | Experimental standalone import, including static meshes linked to a bone |
 | Native animation Actions | Experimental variant-5 import |
-| Native materials | Structural assignment plus bounded single- and two-layer previews |
+| Native materials | All layers combined as in the game, except reflections and moving textures |
 | Runtime decals | Policies preserved; projected geometry not reconstructed |
 | Collision-backed visual props | Authored placements imported with shared mesh data; collision geometry is metadata only |
-| Gameplay entities, AI, and effects | Not imported |
+| Expressions of faces | Not imported; the face has its plain mesh |
+| Gameplay behavior, AI, paths, and effects | Not imported |
 | Edited native resource export | Not supported |
 
 The project-owned `.kzm` interchange format is not a native Killzone format.
@@ -134,7 +146,8 @@ generated packages, and probe output are excluded by
 
 ## Install in Blender
 
-The current add-on version is **0.16.0**.
+The current add-on version is **0.16.0**. What the highlights call the next
+version is in this repository, but not released yet.
 
 Build the extension package from the repository root:
 
@@ -159,14 +172,14 @@ command-line scripts are covered in [companion tools](./docs/companion-tools.md)
 ## Important boundaries
 
 - Native parsers and importers are read-only.
-- Native material graphs are inspectable diagnostics, not a claim of exact
-  final game shading.
-- Generated coordinate routes, some transforms, dynamic palettes, and other
-  runtime state remain explicitly unresolved.
-- Static level imports place the visual mesh references carried by
-  `CollisionMeshInstance`, but do not decode collision geometry. Skinned
-  actors, paths, AI, entities, effects, lights, gameplay behavior, and
-  higher-LOD selection are not imported.
+- Materials combine their layers with the game's equations, but leave out
+  reflections, the bloom of the finished picture, and layers that move or
+  change while the game runs. Each material lists what is missing.
+- Generated coordinate routes and other runtime state remain explicitly
+  unresolved.
+- Level imports show the first level of detail at any distance, and each
+  object as it is when the level starts. Collision geometry, paths, AI,
+  effects, visibility between zones, and gameplay behavior are not imported.
 - Animation import preserves clip identity, binding diagnostics, timing, and
   decomposition residuals. Blender channel approximations are rejected unless
   the caller explicitly permits a measured tolerance.

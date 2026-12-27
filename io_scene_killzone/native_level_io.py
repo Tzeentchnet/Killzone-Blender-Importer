@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 import hashlib
@@ -11,67 +12,81 @@ import struct
 import time
 
 import bpy
-from mathutils import Matrix, Vector
 
 from . import ADDON_VERSION
 from .core.native_level import (
-    NativeCollisionMeshInstance,
     NativeLevel,
     NativeObjectKey,
-    NativeSimpleSkinnedInstance,
-    NativeStaticInstance,
     NativeStaticOccurrence,
-    NativeStaticResourceNode,
     load_native_level,
 )
+from .core.native_layer_stack import plan_native_layers
 from .core.native_level_material import (
     NATIVE_GS_COLOR_ONE,
-    NATIVE_LAYERBUMPDOT3_FRAGMENT_ALPHA,
-    NATIVE_LAYERBUMPDOT3_V4_8_ALPHA,
     NATIVE_MASKEDWRITE_DECODED_ALPHA_CUTOFF,
     NativeAnimatedTexture,
     NativeLevelTexture,
     NativeMaterial,
     native_alpha_reference_byte,
-    supports_bounded_native_layerbumpdot3_preview,
     supports_diagnostic_native_maskedwrite_alphaadd_preview,
 )
-from .native_blender_data import (
-    build_native_mesh,
-    create_packed_rgba_image,
-    set_attribute_values,
+from .native_blender_data import create_packed_rgba_image
+from .native_layer_nodes import build_native_composition
+from .native_level_objects import (
+    NativeLevelObjects,
+    add_native_zones,
+    exclude_collections,
 )
+from .native_model_meshes import native_level_diagnostic_material
 
 
 # The GS blends display-encoded framebuffer bytes. Blender works in linear
 # light, so display-space products are mapped through this gamma.
 NATIVE_DISPLAY_GAMMA = 2.2
-# Fragment alpha the VU supplies on the no-color-stream route
-# (COMBINE_LIGHT_UNLIT_ALPHA_DIV_2); see docs/material_shader_research.md.
-NATIVE_UNLIT_FRAGMENT_ALPHA = 64
 
 
 @dataclass(frozen=True, slots=True)
 class NativeMaterialPreviewOptions:
-    """Opt-in artist approximations layered on the bounded previews."""
+    """How imported materials are shown.
 
-    artist_lightmap_layers: bool = False
+    ``compose_layers`` combines all layers that can be reproduced with the
+    game's own equations; without it, one layer is shown. ``artist_fallback``
+    shows the first picture of materials that are otherwise unresolved.
+    """
+
+    compose_layers: bool = True
     artist_fallback: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class NativeLevelImportResult:
+    """What an import created.
+
+    ``objects`` has everything with a mesh. The others have one object for
+    each one of the level, which is an empty if that has several meshes.
+    ``state_objects`` and ``unplaced_objects`` are in collections that are
+    turned off.
+    """
+
     level: NativeLevel
     root_collection: bpy.types.Collection
-    direct_collection: bpy.types.Collection
     props_collection: bpy.types.Collection
     instance_collection: bpy.types.Collection
     collision_instance_collection: bpy.types.Collection
-    animated_instance_collection: bpy.types.Collection
     objects: tuple[bpy.types.Object, ...]
     static_instance_objects: tuple[bpy.types.Object, ...]
     collision_instance_objects: tuple[bpy.types.Object, ...]
-    animated_instance_objects: tuple[bpy.types.Object, ...]
+    placed_objects: tuple[bpy.types.Object, ...]
+    state_objects: tuple[bpy.types.Object, ...]
+    unplaced_objects: tuple[bpy.types.Object, ...]
+    # Points with the grass as instances, so not in ``objects``.
+    grass_objects: tuple[bpy.types.Object, ...]
+    # Everything drawn before the level, and in it the object that carries the
+    # part that the game moves along with the camera.
+    sky_collection: bpy.types.Collection | None
+    sky_object: bpy.types.Object | None
+    # Of everything that the game shows when the level starts.
+    visible_triangle_count: int
     unique_mesh_count: int
     winding_corrections: int
     native_material_count: int
@@ -83,19 +98,8 @@ class NativeLevelImportResult:
         return (
             self.static_instance_objects
             + self.collision_instance_objects
-            + self.animated_instance_objects
+            + self.placed_objects
         )
-
-
-def _object_matrix(values: tuple[float, ...]) -> Matrix:
-    return Matrix(
-        (
-            values[0:4],
-            values[4:8],
-            values[8:12],
-            values[12:16],
-        )
-    ).transposed()
 
 
 def native_uv_to_blender(
@@ -121,95 +125,11 @@ def set_native_import_provenance(
     )
 
 
-def _set_instance_source_properties(
-    obj: bpy.types.Object,
-    instance: (
-        NativeStaticInstance
-        | NativeCollisionMeshInstance
-        | NativeSimpleSkinnedInstance
-    ),
-    *,
-    serialized_type: str,
-) -> None:
-    obj["killzone_serialized_type"] = serialized_type
-    obj["killzone_occurrence_kind"] = f"explicit-{serialized_type}"
-    obj["killzone_explicit_instance"] = True
-    obj["killzone_source_name"] = instance.name
-    obj["killzone_name_string_index"] = instance.name_index
-    obj["killzone_name_is_identifier"] = instance.name_is_identifier
-    obj["killzone_object_id"] = f"0x{instance.object_id:08X}"
-    obj["killzone_instance_section_offset"] = instance.key.section_offset
-    obj["killzone_instance_object_index"] = instance.key.object_index
-    obj["killzone_instance_directory_key"] = (
-        f"{instance.key.section_offset:08X}:{instance.key.object_index}"
-    )
-    obj["killzone_parent_token"] = f"0x{instance.parent_token:08X}"
-    obj["killzone_resource_token"] = f"0x{instance.resource_token:08X}"
-    obj["killzone_footer"] = f"0x{instance.footer:08X}"
-    obj["killzone_source_matrix_f32"] = list(instance.matrix)
-    obj["killzone_source_matrix_f32_hex"] = struct.pack(
-        "<16f", *instance.matrix
-    ).hex()
-    obj["killzone_transform_conversion"] = (
-        "source-row-vector-matrix-transposed-once"
-    )
-
-
-def _set_reference_key_properties(
-    obj: bpy.types.Object,
-    prefix: str,
-    key: NativeObjectKey,
-) -> None:
-    obj[f"{prefix}_section_offset"] = key.section_offset
-    obj[f"{prefix}_object_index"] = key.object_index
-
-
-def _set_collision_instance_properties(
-    obj: bpy.types.Object,
-    instance: NativeCollisionMeshInstance,
-) -> None:
-    obj["killzone_collision_group"] = (
-        f"0x{instance.collision_group:08X}"
-    )
-    obj["killzone_collision_enabled"] = instance.collision_enabled
-    obj["killzone_collision_resource_token"] = (
-        f"0x{instance.collision_resource_token:08X}"
-    )
-    obj["killzone_collision_resource_type"] = (
-        instance.collision_resource_type
-    )
-    _set_reference_key_properties(
-        obj,
-        "killzone_collision_resource",
-        instance.collision_resource_key,
-    )
-
-
-def _diagnostic_material() -> bpy.types.Material:
-    name = "Killzone Native Level Diagnostic"
-    material = bpy.data.materials.get(name)
-    if material is not None:
-        return material
-    material = bpy.data.materials.new(name)
-    nodes = material.node_tree.nodes
-    links = material.node_tree.links
-    nodes.clear()
-    output = nodes.new("ShaderNodeOutputMaterial")
-    principled = nodes.new("ShaderNodeBsdfPrincipled")
-    object_info = nodes.new("ShaderNodeObjectInfo")
-    principled.inputs["Roughness"].default_value = 0.72
-    principled.inputs["Metallic"].default_value = 0.08
-    links.new(object_info.outputs["Color"], principled.inputs["Base Color"])
-    links.new(principled.outputs["BSDF"], output.inputs["Surface"])
-    material["killzone_diagnostic_material"] = True
-    return material
-
-
 def _native_image_intent(texture: NativeLevelTexture) -> str:
     if texture.pixel_format_name.startswith("ALPHA_"):
         return "scalar-mask"
-    if texture.pixel_format_name == "GLOW_8":
-        return "unresolved-dynamic-palette"
+    if texture.pixel_format_name == "GLOW_8" and texture.base_rgba is None:
+        return "unresolved-glow-palette"
     return "visible-color"
 
 
@@ -418,48 +338,68 @@ def _connect_mixed_wrap_coordinates(
     return combine.outputs["Vector"]
 
 
-def _connect_axis_aligned_transform_6f(
+def _connect_transform_6f(
     *,
     nodes: bpy.types.Nodes,
     links: bpy.types.NodeLinks,
     coordinate_socket: bpy.types.NodeSocket,
     layer: object,
     node_y: float,
-) -> bpy.types.NodeSocket | None:
+) -> tuple[bpy.types.NodeSocket, str]:
+    """Apply a layer's 2D transform; also return the route-status suffix.
+
+    The six floats are two axes and an offset: ``u' = t0*u + t2*v + t4`` and
+    ``v' = t1*u + t3*v + t5`` with the source's V pointing down. The order of
+    the mixed terms is the one that keeps textures free of skew on 806 of the
+    868 mixed-axis layers where the two orders differ clearly.
+    """
+
     transform = layer.transform_6f
     if transform is None:
-        return coordinate_socket
+        return coordinate_socket, ""
     if len(transform) != 6:
         raise ValueError("Native six-float UV transform must have six values")
-    scale_u, cross_v_to_u, cross_u_to_v, scale_v, offset_u, offset_v = (
-        transform
-    )
+    u_from_u, v_from_u, u_from_v, v_from_v, offset_u, offset_v = transform
     tolerance = 1.0e-5
-    if (
-        abs(cross_v_to_u) > tolerance
-        or abs(cross_u_to_v) > tolerance
-    ):
-        return None
+    if abs(v_from_u) <= tolerance and abs(u_from_v) <= tolerance:
+        mapping = nodes.new("ShaderNodeMapping")
+        mapping.name = f"Native Layer {layer.index} Axis UV Transform"
+        mapping.label = "Source UV scale/offset (V-down converted to V-up)"
+        mapping.vector_type = "POINT"
+        mapping.location = (-650.0, node_y)
+        mapping.inputs["Location"].default_value = (
+            offset_u,
+            1.0 - v_from_v - offset_v,
+            0.0,
+        )
+        mapping.inputs["Scale"].default_value = (u_from_u, v_from_v, 1.0)
+        links.new(coordinate_socket, mapping.inputs["Vector"])
+        return mapping.outputs["Vector"], "-bounded-axis-transform6f"
 
-    mapping = nodes.new("ShaderNodeMapping")
-    mapping.name = f"Native Layer {layer.index} Axis UV Transform"
-    mapping.label = (
-        "Bounded source UV scale/offset (V-down converted to V-up)"
-    )
-    mapping.vector_type = "POINT"
-    mapping.location = (-650.0, node_y)
-    mapping.inputs["Location"].default_value = (
-        offset_u,
-        1.0 - scale_v - offset_v,
-        0.0,
-    )
-    mapping.inputs["Scale"].default_value = (
-        scale_u,
-        scale_v,
-        1.0,
-    )
-    links.new(coordinate_socket, mapping.inputs["Vector"])
-    return mapping.outputs["Vector"]
+    combine = nodes.new("ShaderNodeCombineXYZ")
+    combine.name = f"Native Layer {layer.index} UV Transform"
+    combine.label = "Source UV transform (V-down converted to V-up)"
+    combine.location = (-650.0, node_y)
+    for axis, factors, offset, y_offset in (
+        ("X", (u_from_u, -u_from_v, 0.0), u_from_v + offset_u, 60.0),
+        ("Y", (-v_from_u, v_from_v, 0.0), 1.0 - v_from_v - offset_v, -60.0),
+    ):
+        dot = nodes.new("ShaderNodeVectorMath")
+        dot.name = f"Native Layer {layer.index} UV Transform {axis}"
+        dot.operation = "DOT_PRODUCT"
+        dot.inputs[1].default_value = factors
+        dot.location = (-1000.0, node_y + y_offset)
+        dot.hide = True
+        links.new(coordinate_socket, dot.inputs[0])
+        add = nodes.new("ShaderNodeMath")
+        add.name = f"Native Layer {layer.index} UV Offset {axis}"
+        add.operation = "ADD"
+        add.inputs[1].default_value = offset
+        add.location = (-825.0, node_y + y_offset)
+        add.hide = True
+        links.new(dot.outputs["Value"], add.inputs[0])
+        links.new(add.outputs["Value"], combine.inputs[axis])
+    return combine.outputs["Vector"], "-affine-transform6f"
 
 
 def _connect_layer_coordinates(
@@ -483,20 +423,12 @@ def _connect_layer_coordinates(
         uv_node.uv_map = f"Native UV{uv_index}"
         uv_node.location = (-820.0, node_y)
         coordinate_socket = uv_node.outputs["UV"]
-        coordinate_socket = _connect_axis_aligned_transform_6f(
+        coordinate_socket, transform_suffix = _connect_transform_6f(
             nodes=nodes,
             links=links,
             coordinate_socket=coordinate_socket,
             layer=layer,
             node_y=node_y,
-        )
-        if coordinate_socket is None:
-            nodes.remove(uv_node)
-            return "preserved-unconnected-transform-convention-unresolved"
-        transform_suffix = (
-            "-bounded-axis-transform6f"
-            if layer.transform_6f is not None
-            else ""
         )
         if (layer.wrap_s == 0) != (layer.wrap_t == 0):
             coordinate_socket = _connect_mixed_wrap_coordinates(
@@ -537,9 +469,10 @@ def _native_material(
     images_by_token: dict[tuple[int, str], bpy.types.Image],
 ) -> bpy.types.Material:
     level_name = PurePosixPath(level_path).stem
-    material = bpy.data.materials.new(
-        f"{level_name} Material 0x{native.object_id:08X}"
-    )
+    name = f"{level_name} Material 0x{native.object_id:08X}"
+    if native.surface:
+        name += f" {native.surface_name or f'Surface {native.surface}'}"
+    material = bpy.data.materials.new(name)
     nodes = material.node_tree.nodes
     links = material.node_tree.links
     nodes.clear()
@@ -566,7 +499,7 @@ def _native_material(
             "flags": layer.flags,
             "operation": layer.operation,
             "operation_name": _OPERATION_NAMES[layer.operation],
-            "lighting_mode": layer.lighting_mode,
+            "culling_mode": layer.culling_mode,
             "z_write": layer.z_write,
             "framebuffer_selector": layer.framebuffer_selector,
             "depth_comparison": layer.depth_comparison,
@@ -576,7 +509,7 @@ def _native_material(
             "wrap_t": layer.wrap_t,
             "filter_policy": layer.filter_policy,
             "texture_enabled": layer.texture_enabled,
-            "tfx_policy": layer.tfx_policy,
+            "color_source_mode": layer.color_source_mode,
             "alpha_source_mode": layer.alpha_source_mode,
             "coordinate_selector": layer.coordinate_selector,
             "palette_policy": layer.palette_policy,
@@ -716,6 +649,7 @@ def _native_material(
                 frames,
                 separators=(",", ":"),
             )
+            node["killzone_animation_speed"] = animation.speed
             document["frames"] = frames
             document["coordinate_route_status"] = route_status
             document["image_intent"] = image_intent
@@ -732,12 +666,6 @@ def _native_material(
             ]
         layer_documents.append(document)
 
-    material["killzone_bounded_layerbumpdot3_candidate"] = (
-        supports_bounded_native_layerbumpdot3_preview(
-            native.layers,
-            textures_by_token,
-        )
-    )
     material["killzone_maskedwrite_alphaadd_cutout_candidate"] = (
         supports_diagnostic_native_maskedwrite_alphaadd_preview(
             native.layers,
@@ -749,6 +677,8 @@ def _native_material(
     material["killzone_core_local_token"] = (
         f"0x{native.object_id:08X}"
     )
+    material["killzone_surface"] = native.surface
+    material["killzone_surface_name"] = native.surface_name
     material["killzone_layers_json"] = json.dumps(
         layer_documents,
         separators=(",", ":"),
@@ -818,6 +748,8 @@ def _quantized_alpha_byte(
     links: bpy.types.NodeLinks,
     alpha_socket: bpy.types.NodeSocket,
     prefix: str,
+    byte_scale: float = 255.0,
+    rounding: str = "ROUND",
 ) -> bpy.types.NodeSocket:
     lower = _ensure_shader_node(
         nodes,
@@ -847,7 +779,7 @@ def _quantized_alpha_byte(
         f"{prefix} Byte Scale",
     )
     scale.operation = "MULTIPLY"
-    scale.inputs[1].default_value = 255.0
+    scale.inputs[1].default_value = byte_scale
     _replace_input_link(
         links,
         scale.inputs[0],
@@ -859,7 +791,7 @@ def _quantized_alpha_byte(
         "ShaderNodeMath",
         f"{prefix} Byte Quantize",
     )
-    quantize.operation = "ROUND"
+    quantize.operation = rounding
     _replace_input_link(
         links,
         quantize.inputs[0],
@@ -894,11 +826,15 @@ def _native_alpha_test_mask(
         never.outputs["Value"].default_value = 0.0
         return never.outputs["Value"]
 
+    # The runtime reference is half of the stored one because an opaque
+    # texel reaches the test as byte 127, not 255.
     quantized_alpha = _quantized_alpha_byte(
         nodes=nodes,
         links=links,
         alpha_socket=alpha_socket,
         prefix=prefix,
+        byte_scale=127.5,
+        rounding="FLOOR",
     )
 
     comparison = _ensure_shader_node(
@@ -1103,262 +1039,18 @@ def supports_bounded_native_alphaadd_preview(
         return False
     return (
         layer.get("flags") == 0
-        and layer.get("lighting_mode") in (0, 1)
+        and layer.get("culling_mode") in (0, 1)
         and layer.get("z_write") == 0
         and layer.get("framebuffer_selector") == 1
         and layer.get("depth_comparison") == 3
         and layer.get("alpha_test") == 7
         and layer.get("alpha_reference") == 0
         and layer.get("texture_enabled") == 1
-        and layer.get("tfx_policy") == 1
+        and layer.get("color_source_mode") == 1
         and layer.get("alpha_source_mode") == 0
         and layer.get("fade_mode") in (0, 2)
         and layer.get("vu_features") == [False, False]
     )
-
-
-def _connect_bounded_native_layerbumpdot3_preview(
-    *,
-    material: bpy.types.Material,
-    layer_documents: list[Mapping[str, object]],
-    nodes: bpy.types.Nodes,
-    links: bpy.types.NodeLinks,
-    principled: bpy.types.Node,
-) -> bool:
-    if not material.get("killzone_bounded_layerbumpdot3_candidate"):
-        return False
-    if len(layer_documents) != 2:
-        return False
-    base_layer, detail_layer = layer_documents
-    if not (
-        base_layer.get("index") == 0
-        and base_layer.get("operation") == 5
-        and base_layer.get("pixel_format") in ("INDEX_4", "INDEX_8")
-        and base_layer.get("coordinate_route_status")
-        == "connected-native-uv0"
-        and detail_layer.get("index") == 1
-        and detail_layer.get("operation") == 18
-        and detail_layer.get("pixel_format") == "ALPHA_8"
-        and detail_layer.get("coordinate_route_status")
-        == "connected-native-uv1"
-    ):
-        return False
-
-    image_nodes: dict[int, bpy.types.Node] = {}
-    for node in nodes:
-        if (
-            node.type == "TEX_IMAGE"
-            and node.image is not None
-            and node.get("killzone_layer_index") in (0, 1)
-        ):
-            image_nodes[int(node["killzone_layer_index"])] = node
-    if image_nodes.keys() != {0, 1}:
-        return False
-    base_image = image_nodes[0]
-    detail_image = image_nodes[1]
-    if base_image.extension != "REPEAT" or detail_image.extension != "EXTEND":
-        return False
-    lighting_mode = int(base_layer.get("lighting_mode", -1))
-    if lighting_mode not in (0, 1):
-        return False
-
-    base_color_socket = base_image.outputs["Color"]
-    if lighting_mode == 1:
-        base_color_socket, _ = _connect_v4_8_modulation(
-            nodes=nodes,
-            links=links,
-            principled=principled,
-            image_node=base_image,
-            diagnostic=False,
-        )
-
-    alpha_byte = _ensure_shader_node(
-        nodes,
-        "ShaderNodeMath",
-        "Native Layer 1 Alpha Byte",
-    )
-    alpha_byte.operation = "MULTIPLY"
-    alpha_byte.use_clamp = False
-    alpha_byte.label = "At byte = texture alpha * 255"
-    alpha_byte.location = (-250.0, -380.0)
-    alpha_byte.inputs[1].default_value = 255.0
-    _replace_input_link(
-        links,
-        alpha_byte.inputs[0],
-        detail_image.outputs["Alpha"],
-    )
-
-    fragment_alpha = _ensure_shader_node(
-        nodes,
-        "ShaderNodeMath",
-        "Native Layer 1 Fragment Alpha",
-    )
-    fragment_alpha.operation = "ADD"
-    fragment_alpha.use_clamp = False
-    fragment_alpha.label = (
-        "GS HIGHLIGHT: At + trunc(V4-8 alpha 127 / 2)"
-    )
-    fragment_alpha.location = (-30.0, -380.0)
-    fragment_alpha.inputs[1].default_value = float(
-        NATIVE_LAYERBUMPDOT3_FRAGMENT_ALPHA
-    )
-    _replace_input_link(
-        links,
-        fragment_alpha.inputs[0],
-        alpha_byte.outputs["Value"],
-    )
-
-    highlight_clamp = _ensure_shader_node(
-        nodes,
-        "ShaderNodeMath",
-        "Native Layer 1 HIGHLIGHT Clamp",
-    )
-    highlight_clamp.operation = "MINIMUM"
-    highlight_clamp.use_clamp = False
-    highlight_clamp.label = "As = min(At + 63, 255)"
-    highlight_clamp.location = (190.0, -380.0)
-    highlight_clamp.inputs[1].default_value = 255.0
-    _replace_input_link(
-        links,
-        highlight_clamp.inputs[0],
-        fragment_alpha.outputs["Value"],
-    )
-
-    multiplier = _ensure_shader_node(
-        nodes,
-        "ShaderNodeMath",
-        "Native Layer 1 GS Multiplier",
-    )
-    multiplier.operation = "DIVIDE"
-    multiplier.use_clamp = False
-    multiplier.label = "Blend 0x89 factor: As / 128"
-    multiplier.location = (410.0, -380.0)
-    multiplier.inputs[1].default_value = float(NATIVE_GS_COLOR_ONE)
-    _replace_input_link(
-        links,
-        multiplier.inputs[0],
-        highlight_clamp.outputs["Value"],
-    )
-
-    multiplier_gamma = _ensure_shader_node(
-        nodes,
-        "ShaderNodeMath",
-        "Native Layer 1 GS Multiplier Display Gamma",
-    )
-    multiplier_gamma.operation = "POWER"
-    multiplier_gamma.use_clamp = False
-    multiplier_gamma.label = "Display-space factor to linear"
-    multiplier_gamma.location = (520.0, -380.0)
-    multiplier_gamma.inputs[1].default_value = NATIVE_DISPLAY_GAMMA
-    _replace_input_link(
-        links,
-        multiplier_gamma.inputs[0],
-        multiplier.outputs["Value"],
-    )
-
-    framebuffer_scale = _ensure_shader_node(
-        nodes,
-        "ShaderNodeVectorMath",
-        "Native LayerBumpDot3 Framebuffer Scale",
-    )
-    framebuffer_scale.operation = "SCALE"
-    framebuffer_scale.label = "Layer 0 RGB * min(At + 63, 255) / 128"
-    framebuffer_scale.location = (640.0, -80.0)
-    _replace_input_link(
-        links,
-        framebuffer_scale.inputs[0],
-        base_color_socket,
-    )
-    _replace_input_link(
-        links,
-        framebuffer_scale.inputs[3],
-        multiplier_gamma.outputs["Value"],
-    )
-    composed_color = _connect_gs_color_clamp(
-        nodes=nodes,
-        links=links,
-        color_socket=framebuffer_scale.outputs["Vector"],
-        name="Native LayerBumpDot3 Framebuffer Clamp",
-        location=(820.0, -80.0),
-    )
-
-    _replace_input_link(
-        links,
-        principled.inputs["Base Color"],
-        composed_color,
-    )
-    _replace_input_link(
-        links,
-        principled.inputs["Emission Color"],
-        composed_color,
-    )
-    for link in tuple(principled.inputs["Alpha"].links):
-        links.remove(link)
-    principled.inputs["Alpha"].default_value = 1.0
-    principled.inputs["Emission Strength"].default_value = 0.35
-    _connect_emission_surface(
-        material=material,
-        nodes=nodes,
-        links=links,
-        color_socket=composed_color,
-        alpha_socket=None,
-        render_method="DITHERED",
-    )
-
-    detail_image["killzone_preview_role"] = (
-        "framebuffer-alpha-multiplier-not-normal-map"
-    )
-    material["killzone_layer_images_connected_to_shader"] = True
-    material["killzone_preview_mode"] = (
-        "two-layer-alphaadd-layerbumpdot3"
-    )
-    material["killzone_preview_layer_index"] = 0
-    material["killzone_preview_layer_indices_json"] = "[0,1]"
-    material["killzone_preview_detail_layer_index"] = 1
-    material["killzone_preview_alpha_connected"] = False
-    material["killzone_preview_ps2_color_one"] = NATIVE_GS_COLOR_ONE
-    material["killzone_preview_fragment_alpha_byte"] = (
-        NATIVE_LAYERBUMPDOT3_FRAGMENT_ALPHA
-    )
-    material["killzone_preview_v4_8_alpha_byte"] = (
-        NATIVE_LAYERBUMPDOT3_V4_8_ALPHA
-    )
-    material["killzone_preview_fragment_alpha_source"] = (
-        "uniform-native-v4-8-alpha-div-2"
-    )
-    material["killzone_preview_base_v4_8_rgb_modulation"] = (
-        lighting_mode == 1
-    )
-    material["killzone_preview_detail_tfx"] = "HIGHLIGHT"
-    material["killzone_preview_gs_alpha_policy"] = "0x89"
-    material["killzone_preview_native_equation"] = (
-        "min(layer0.rgb * min(layer1.alpha_byte + 63, 255) / 128, 255)"
-    )
-    material["killzone_preview_modulation_space"] = "display-gamma"
-    material["killzone_preview_display_gamma"] = NATIVE_DISPLAY_GAMMA
-    material["killzone_preview_emission_strength"] = 1.0
-    material["killzone_shader_profile"] = "bounded-native-preview"
-    unimplemented_state = [
-        "framebuffer-history-before-layer0",
-        "gs-byte-quantization",
-    ]
-    if lighting_mode == 1:
-        unimplemented_state.append(
-            "complete-native-vu-lighting-before-layer0"
-        )
-    material["killzone_shader_unimplemented_state_json"] = json.dumps(
-        unimplemented_state,
-        separators=(",", ":"),
-    )
-    material["killzone_shader_status"] = (
-        "Resolved bounded direct-UV0/UV1 ALPHAADD + LAYERBUMPDOT3 "
-        "composition: uniform V4-8 A=127 produces fragment alpha 63; "
-        "layer 1 uses GS HIGHLIGHT min(At + 63, 255) "
-        "and blend 0x89 destination scaling by As/128; framebuffer history "
-        "before layer 0 and byte quantization remain host limitations; "
-        "modulation is evaluated in display-gamma space and saturated"
-    )
-    return True
 
 
 def _connect_diagnostic_native_maskedwrite_alphaadd_preview(
@@ -1514,14 +1206,8 @@ def select_native_color_diagnostic_layer(
         selector = layer.get("coordinate_selector")
         if not isinstance(selector, int) or not 0 <= selector <= 7:
             return False
-        route_status = str(layer.get("coordinate_route_status", ""))
-        if route_status.startswith("connected-native-uv"):
-            return True
-        return (
-            route_status
-            == "preserved-unconnected-transform-convention-unresolved"
-            and layer.get("matrix_4x4") is None
-            and layer.get("transform_6f") is not None
+        return str(layer.get("coordinate_route_status", "")).startswith(
+            "connected-native-uv"
         )
 
     if (
@@ -1581,9 +1267,11 @@ def _connect_v4_8_modulation(
     principled: bpy.types.Node,
     image_node: bpy.types.Node,
     diagnostic: bool,
+    use_alpha: bool,
 ) -> tuple[bpy.types.NodeSocket, bpy.types.NodeSocket]:
-    """Modulate layer-0 texture color/alpha by Native V4-8.
+    """Modulate layer-0 texture color, and optionally alpha, by Native V4-8.
 
+    Alpha is only used where the layer's alpha source is the vertex color.
     The GS computes ``tex * vertex / 128`` on display-encoded bytes. The
     image texture is already linearised, so the vertex factor is raised to
     the display gamma before multiplying; the result is then saturated as
@@ -1657,6 +1345,24 @@ def _connect_v4_8_modulation(
         location=(240.0, 20.0),
     )
 
+    _replace_input_link(
+        links,
+        principled.inputs["Base Color"],
+        color_socket,
+    )
+    _replace_input_link(
+        links,
+        principled.inputs["Emission Color"],
+        color_socket,
+    )
+    if not use_alpha:
+        _replace_input_link(
+            links,
+            principled.inputs["Alpha"],
+            image_node.outputs["Alpha"],
+        )
+        return color_socket, image_node.outputs["Alpha"]
+
     alpha_multiply = _ensure_shader_node(
         nodes,
         "ShaderNodeMath",
@@ -1692,20 +1398,14 @@ def _connect_v4_8_modulation(
 
     _replace_input_link(
         links,
-        principled.inputs["Base Color"],
-        color_socket,
-    )
-    _replace_input_link(
-        links,
-        principled.inputs["Emission Color"],
-        color_socket,
-    )
-    _replace_input_link(
-        links,
         principled.inputs["Alpha"],
         alpha_scale.outputs["Value"],
     )
     return color_socket, alpha_scale.outputs["Value"]
+
+
+def _uses_vertex_color(layer: Mapping[str, object]) -> bool:
+    return layer.get("color_source_mode") in (1, 3, 4)
 
 
 def _connect_native_color_diagnostic(
@@ -1734,34 +1434,19 @@ def _connect_native_color_diagnostic(
     if image_node is None:
         return False
 
-    route_status = str(layer["coordinate_route_status"])
-    transform_ignored = route_status.startswith(
-        "preserved-unconnected-transform"
-    )
-    if transform_ignored:
-        selector = int(layer["coordinate_selector"])
-        uv_index = selector if selector <= 3 else 0
-        uv_node = _ensure_shader_node(
-            nodes,
-            "ShaderNodeUVMap",
-            f"Native Layer {layer_index} Diagnostic UV{uv_index}",
-        )
-        uv_node.label = (
-            f"Diagnostic Native UV{uv_index}; six-float transform ignored"
-        )
-        uv_node.uv_map = f"Native UV{uv_index}"
-        uv_node.location = (-820.0, -300.0 * layer_index)
-        _replace_input_link(
-            links,
-            image_node.inputs["Vector"],
-            uv_node.outputs["UV"],
-        )
-        image_node["killzone_preview_coordinate_route"] = (
-            f"diagnostic-native-uv{uv_index}-transform-ignored"
-        )
-
     operation = int(layer["operation"])
-    use_v4_8 = use_v4_8 and operation == 5
+    # LIGHTMAPCOLOR writes no color. In a same-texture pair the visible color
+    # and its light come from the ALPHAADD layer.
+    color_layer = next(
+        (
+            candidate
+            for candidate in layer_documents
+            if candidate.get("operation") in (0, 5, 8)
+            and candidate.get("resource_token") == layer["resource_token"]
+        ),
+        layer,
+    )
+    use_v4_8 = use_v4_8 and _uses_vertex_color(color_layer)
     if use_v4_8:
         color_socket, source_alpha_socket = _connect_v4_8_modulation(
             nodes=nodes,
@@ -1769,6 +1454,7 @@ def _connect_native_color_diagnostic(
             principled=principled,
             image_node=image_node,
             diagnostic=True,
+            use_alpha=color_layer.get("alpha_source_mode") == 1,
         )
     else:
         _replace_input_link(
@@ -1871,7 +1557,6 @@ def _connect_native_color_diagnostic(
             int(layer.get("alpha_reference", 0))
         )
     )
-    material["killzone_preview_transform_ignored"] = transform_ignored
     material["killzone_preview_v4_8_modulation"] = use_v4_8
     if use_v4_8:
         material["killzone_preview_modulation_space"] = "display-gamma"
@@ -1892,197 +1577,6 @@ def _connect_native_color_diagnostic(
         )
     )
     return True
-
-
-def _connect_artist_write_layerbumpdot3(
-    *,
-    material: bpy.types.Material,
-    layer_documents: list[Mapping[str, object]],
-    nodes: bpy.types.Nodes,
-    links: bpy.types.NodeLinks,
-    base_color_socket: bpy.types.NodeSocket,
-    meshes: set[bpy.types.Mesh],
-) -> bpy.types.NodeSocket | None:
-    """Compose a LAYERBUMPDOT3 scalar layer over a WRITE base.
-
-    Uses the GS HIGHLIGHT/0x89 equation proved for the HQ Grounds family,
-    ``Cd * min(At + Af, 255) / 128``, with fragment alpha ``Af`` taken from
-    Native V4-8 alpha / 2 when every user mesh carries the color stream and
-    the unlit-route constant 64 otherwise. Applying it to WRITE bases is an
-    artist approximation: it restores the baked shading these layers carry
-    but has not been compared against a GS capture for this family.
-    """
-
-    detail = next(
-        (
-            layer
-            for layer in layer_documents[1:]
-            if layer.get("kind") == "texture"
-            and layer.get("operation") == 18
-            and layer.get("pixel_format") in ("ALPHA_4", "ALPHA_8")
-            and layer.get("effective_image_bank") == "normal"
-            and str(layer.get("coordinate_route_status", "")).startswith(
-                "connected-native-uv"
-            )
-        ),
-        None,
-    )
-    if detail is None:
-        return None
-    detail_index = int(detail["index"])
-    detail_node = next(
-        (
-            node
-            for node in nodes
-            if node.type == "TEX_IMAGE"
-            and node.get("killzone_layer_index") == detail_index
-            and node.image is not None
-        ),
-        None,
-    )
-    if detail_node is None:
-        return None
-
-    prefix = f"Native Artist Layer {detail_index}"
-    x = 260.0
-    y = -300.0 * detail_index
-    alpha_byte = _ensure_shader_node(
-        nodes, "ShaderNodeMath", f"{prefix} Alpha Byte"
-    )
-    alpha_byte.operation = "MULTIPLY"
-    alpha_byte.label = "At byte = texture alpha * 255"
-    alpha_byte.location = (x, y)
-    alpha_byte.inputs[1].default_value = 255.0
-    _replace_input_link(
-        links, alpha_byte.inputs[0], detail_node.outputs["Alpha"]
-    )
-
-    uses_v4_8 = bool(meshes) and all(
-        _mesh_material_has_native_v4_8(mesh, material) for mesh in meshes
-    )
-    fragment = _ensure_shader_node(
-        nodes, "ShaderNodeMath", f"{prefix} Fragment Alpha"
-    )
-    fragment.operation = "ADD"
-    fragment.location = (x + 440.0, y)
-    _replace_input_link(links, fragment.inputs[0], alpha_byte.outputs[0])
-    if uses_v4_8:
-        vertex_color = _ensure_shader_node(
-            nodes, "ShaderNodeVertexColor", f"{prefix} V4-8"
-        )
-        vertex_color.layer_name = "Native V4-8"
-        vertex_color.location = (x - 200.0, y - 160.0)
-        vertex_byte = _ensure_shader_node(
-            nodes, "ShaderNodeMath", f"{prefix} V4-8 Alpha Byte"
-        )
-        vertex_byte.operation = "MULTIPLY"
-        vertex_byte.inputs[1].default_value = 255.0
-        vertex_byte.location = (x, y - 160.0)
-        _replace_input_link(
-            links, vertex_byte.inputs[0], vertex_color.outputs["Alpha"]
-        )
-        vertex_round = _ensure_shader_node(
-            nodes, "ShaderNodeMath", f"{prefix} V4-8 Alpha Round"
-        )
-        vertex_round.operation = "ROUND"
-        vertex_round.location = (x + 110.0, y - 160.0)
-        _replace_input_link(
-            links, vertex_round.inputs[0], vertex_byte.outputs[0]
-        )
-        vertex_half = _ensure_shader_node(
-            nodes, "ShaderNodeMath", f"{prefix} V4-8 Alpha Half"
-        )
-        vertex_half.operation = "DIVIDE"
-        vertex_half.inputs[1].default_value = 2.0
-        vertex_half.location = (x + 220.0, y - 160.0)
-        _replace_input_link(
-            links, vertex_half.inputs[0], vertex_round.outputs[0]
-        )
-        vertex_floor = _ensure_shader_node(
-            nodes, "ShaderNodeMath", f"{prefix} V4-8 Alpha Truncate"
-        )
-        vertex_floor.operation = "FLOOR"
-        vertex_floor.location = (x + 330.0, y - 160.0)
-        _replace_input_link(
-            links, vertex_floor.inputs[0], vertex_half.outputs[0]
-        )
-        _replace_input_link(
-            links, fragment.inputs[1], vertex_floor.outputs[0]
-        )
-        fragment.label = "At + trunc(V4-8 alpha / 2)"
-    else:
-        for link in tuple(fragment.inputs[1].links):
-            links.remove(link)
-        fragment.inputs[1].default_value = float(NATIVE_UNLIT_FRAGMENT_ALPHA)
-        fragment.label = f"At + {NATIVE_UNLIT_FRAGMENT_ALPHA} (unlit route)"
-
-    highlight = _ensure_shader_node(
-        nodes, "ShaderNodeMath", f"{prefix} HIGHLIGHT Clamp"
-    )
-    highlight.operation = "MINIMUM"
-    highlight.inputs[1].default_value = 255.0
-    highlight.location = (x + 550.0, y)
-    _replace_input_link(links, highlight.inputs[0], fragment.outputs[0])
-
-    multiplier = _ensure_shader_node(
-        nodes, "ShaderNodeMath", f"{prefix} GS Multiplier"
-    )
-    multiplier.operation = "DIVIDE"
-    multiplier.inputs[1].default_value = float(NATIVE_GS_COLOR_ONE)
-    multiplier.location = (x + 660.0, y)
-    _replace_input_link(links, multiplier.inputs[0], highlight.outputs[0])
-
-    multiplier_gamma = _ensure_shader_node(
-        nodes, "ShaderNodeMath", f"{prefix} GS Multiplier Display Gamma"
-    )
-    multiplier_gamma.operation = "POWER"
-    multiplier_gamma.inputs[1].default_value = NATIVE_DISPLAY_GAMMA
-    multiplier_gamma.location = (x + 770.0, y)
-    _replace_input_link(
-        links, multiplier_gamma.inputs[0], multiplier.outputs[0]
-    )
-
-    scale = _ensure_shader_node(
-        nodes, "ShaderNodeVectorMath", f"{prefix} Framebuffer Scale"
-    )
-    scale.operation = "SCALE"
-    scale.label = "Layer 0 RGB * min(At + Af, 255) / 128"
-    scale.location = (x + 880.0, y + 120.0)
-    _replace_input_link(links, scale.inputs[0], base_color_socket)
-    _replace_input_link(links, scale.inputs[3], multiplier_gamma.outputs[0])
-
-    detail_node["killzone_preview_role"] = (
-        "artist-framebuffer-alpha-multiplier-not-normal-map"
-    )
-    material["killzone_preview_detail_layer_index"] = detail_index
-    material["killzone_preview_fragment_alpha_source"] = (
-        "v4-8-alpha-div-2" if uses_v4_8 else "constant-64-unlit-route"
-    )
-    return _connect_gs_color_clamp(
-        nodes=nodes,
-        links=links,
-        color_socket=scale.outputs["Vector"],
-        name=f"{prefix} Framebuffer Clamp",
-        location=(x + 1060.0, y + 120.0),
-    )
-
-
-def _mark_artist_write_layerbumpdot3(material: bpy.types.Material) -> None:
-    detail_index = int(material["killzone_preview_detail_layer_index"])
-    material["killzone_preview_mode"] = "layer0-write-plus-layerbumpdot3"
-    material["killzone_preview_layer_indices_json"] = json.dumps(
-        [0, detail_index],
-        separators=(",", ":"),
-    )
-    material["killzone_preview_artist_lightmap"] = True
-    material["killzone_preview_modulation_space"] = "display-gamma"
-    material["killzone_preview_display_gamma"] = NATIVE_DISPLAY_GAMMA
-    material["killzone_shader_profile"] = "artist-approximation"
-    material["killzone_shader_status"] = (
-        "Unlit WRITE preview with the LAYERBUMPDOT3 scalar layer composed "
-        "as GS HIGHLIGHT/0x89 framebuffer scaling in display-gamma space; "
-        "artist approximation not yet compared with a GS capture"
-    )
 
 
 def _connect_artist_fallback_preview(
@@ -2162,21 +1656,204 @@ def _connect_artist_fallback_preview(
     return True
 
 
+def _set_unlit_surface(
+    *,
+    material: bpy.types.Material,
+    nodes: bpy.types.Nodes,
+    links: bpy.types.NodeLinks,
+    color_socket: bpy.types.NodeSocket,
+    filter_socket: bpy.types.NodeSocket,
+) -> None:
+    """Add light to, and filter, what is behind the surface."""
+
+    output = next(node for node in nodes if node.type == "OUTPUT_MATERIAL")
+    emission = _ensure_shader_node(
+        nodes, "ShaderNodeEmission", "Killzone Preview Emission"
+    )
+    emission.label = "Light added to what is behind"
+    transparent = _ensure_shader_node(
+        nodes, "ShaderNodeBsdfTransparent", "Killzone Preview Transparent"
+    )
+    transparent.label = "What is behind, filtered"
+    add = _ensure_shader_node(
+        nodes, "ShaderNodeAddShader", "Killzone Preview Surface Add"
+    )
+    _replace_input_link(links, emission.inputs["Color"], color_socket)
+    _replace_input_link(links, transparent.inputs["Color"], filter_socket)
+    _replace_input_link(links, add.inputs[0], emission.outputs["Emission"])
+    _replace_input_link(links, add.inputs[1], transparent.outputs["BSDF"])
+    _replace_input_link(links, output.inputs["Surface"], add.outputs["Shader"])
+    material.surface_render_method = "BLENDED"
+
+
+def _connect_native_composition(
+    *,
+    material: bpy.types.Material,
+    layer_documents: list[Mapping[str, object]],
+    nodes: bpy.types.Nodes,
+    links: bpy.types.NodeLinks,
+    principled: bpy.types.Node,
+    meshes: set[bpy.types.Mesh],
+    has_zone_light: bool,
+) -> bool:
+    """Combine the layers with the game's equations.
+
+    Layers that need something the importer cannot provide, such as
+    reflection coordinates, are left out and listed on the material.
+    """
+
+    images: dict[int, bpy.types.Node] = {}
+    normal_banks: dict[int, bpy.types.Node] = {}
+    for node in nodes:
+        if node.type != "TEX_IMAGE":
+            continue
+        layer_index = node.get("killzone_layer_index")
+        if isinstance(layer_index, int):
+            images[layer_index] = node
+        elif node.get("killzone_palette_variant") == "normal":
+            name = node.name.removeprefix("Native Layer ")
+            normal_banks[int(name.split(" ", 1)[0])] = node
+    for layer_index, node in images.items():
+        if node.image is None and layer_index in normal_banks:
+            node.image = normal_banks[layer_index].image
+
+    plan = plan_native_layers(
+        layer_documents,
+        image_layers={
+            index for index, node in images.items() if node.image is not None
+        },
+        has_vertex_colors=bool(meshes)
+        and all(
+            _mesh_material_has_native_v4_8(mesh, material) for mesh in meshes
+        ),
+        weight_count=min(
+            (
+                _mesh_material_blend_weight_count(mesh, material)
+                for mesh in meshes
+            ),
+            default=0,
+        ),
+        has_zone_light=has_zone_light,
+    )
+    if plan is None:
+        return False
+    composition = build_native_composition(
+        nodes=nodes,
+        links=links,
+        plan=plan,
+        images=images,
+        inverted_images=frozenset(
+            index
+            for index, node in images.items()
+            if node.get("killzone_palette_policy") == "complement"
+            and node.image is not None
+            and node.image.get("killzone_palette_bank") == "complement"
+        ),
+        display_gamma=NATIVE_DISPLAY_GAMMA,
+    )
+    if composition is None:
+        return False
+
+    _replace_input_link(
+        links, principled.inputs["Base Color"], composition.color
+    )
+    _replace_input_link(
+        links, principled.inputs["Emission Color"], composition.color
+    )
+    principled.inputs["Emission Strength"].default_value = 0.35
+    if composition.filter_color is not None:
+        _set_unlit_surface(
+            material=material,
+            nodes=nodes,
+            links=links,
+            color_socket=composition.color,
+            filter_socket=composition.filter_color,
+        )
+    else:
+        if composition.opacity is not None:
+            _replace_input_link(
+                links, principled.inputs["Alpha"], composition.opacity
+            )
+        # BLENDED surfaces write no depth in EEVEE, so layers that do in the
+        # game need DITHERED.
+        _connect_emission_surface(
+            material=material,
+            nodes=nodes,
+            links=links,
+            color_socket=composition.color,
+            alpha_socket=composition.opacity,
+            render_method=(
+                "DITHERED"
+                if composition.opacity is None
+                or any(step.writes_depth for step in plan.steps)
+                else "BLENDED"
+            ),
+        )
+    material.use_backface_culling = plan.backface_culling
+
+    composed = [step.index for step in plan.steps]
+    missing = [
+        [index, reason]
+        for index, reason in plan.skipped
+        if reason not in ("covered", "texture-without-alpha")
+    ]
+    material["killzone_layer_images_connected_to_shader"] = True
+    material["killzone_preview_mode"] = "composed-layers"
+    if composed:
+        material["killzone_preview_layer_index"] = composed[0]
+    material["killzone_preview_layer_indices_json"] = json.dumps(
+        composed, separators=(",", ":")
+    )
+    material["killzone_preview_skipped_layers_json"] = json.dumps(
+        [list(entry) for entry in plan.skipped], separators=(",", ":")
+    )
+    material["killzone_preview_modulation_space"] = "display-gamma"
+    material["killzone_preview_display_gamma"] = NATIVE_DISPLAY_GAMMA
+    material["killzone_preview_emission_strength"] = 1.0
+    material["killzone_shader_profile"] = (
+        "composed-native-layers-incomplete"
+        if missing
+        else "composed-native-layers"
+    )
+    material["killzone_shader_unimplemented_state_json"] = json.dumps(
+        sorted(
+            {f"layer-{index}-{reason}" for index, reason in missing}
+            | set(plan.approximations)
+            | {"gs-byte-truncation"}
+        ),
+        separators=(",", ":"),
+    )
+    material["killzone_shader_status"] = (
+        f"Unlit: {len(composed)} of {len(layer_documents)} layers combined "
+        "with the game's own blend equations"
+        + (
+            "; left out: "
+            + ", ".join(f"layer {index} ({reason})" for index, reason in missing)
+            if missing
+            else ""
+        )
+    )
+    return True
+
+
 def enable_bounded_native_material_previews(
     materials: Iterable[bpy.types.Material],
     objects: Iterable[bpy.types.Object],
     *,
     include_write: bool,
     include_color_diagnostics: bool = False,
-    artist_lightmap_layers: bool = False,
+    compose_layers: bool = False,
     artist_fallback: bool = False,
+    has_zone_light: bool = False,
 ) -> dict[str, int]:
     """Connect the admitted preview graphs and return per-family counts.
 
-    ``artist_lightmap_layers`` composes a LAYERBUMPDOT3 scalar layer over
-    admitted WRITE bases, and ``artist_fallback`` shows a decoded color
-    layer for otherwise unresolved materials. Both are labeled artist
-    approximations rather than native reconstructions.
+    ``compose_layers`` combines the layers of every material that can be
+    reproduced. The single-layer previews are for the others, or for all
+    materials without it. ``artist_fallback`` shows a decoded color layer for
+    otherwise unresolved materials, labeled as an approximation.
+    ``has_zone_light`` says that each object has the light of its place in
+    its custom properties.
     """
 
     native_materials = tuple(materials)
@@ -2219,31 +1896,16 @@ def enable_bounded_native_material_previews(
         layer_documents = json.loads(raw_layers)
 
         meshes = user_meshes[material]
-        if (
-            meshes
-            and all(
-                _mesh_material_has_native_v4_8(mesh, material)
-                and _mesh_material_native_v4_8_alpha_range(
-                    mesh,
-                    material,
-                )
-                == (
-                    NATIVE_LAYERBUMPDOT3_V4_8_ALPHA,
-                    NATIVE_LAYERBUMPDOT3_V4_8_ALPHA,
-                )
-                for mesh in meshes
-            )
-            and _connect_bounded_native_layerbumpdot3_preview(
-                material=material,
-                layer_documents=layer_documents,
-                nodes=nodes,
-                links=links,
-                principled=principled,
-            )
+        if compose_layers and _connect_native_composition(
+            material=material,
+            layer_documents=layer_documents,
+            nodes=nodes,
+            links=links,
+            principled=principled,
+            meshes=meshes,
+            has_zone_light=has_zone_light,
         ):
-            counts["layerbumpdot3"] = (
-                counts.get("layerbumpdot3", 0) + 1
-            )
+            counts["composed"] = counts.get("composed", 0) + 1
             continue
 
         if _connect_diagnostic_native_maskedwrite_alphaadd_preview(
@@ -2282,24 +1944,28 @@ def enable_bounded_native_material_previews(
                         "",
                     )
                 )
-                bounded_axis_transform = (
-                    "-bounded-axis-transform6f" in coordinate_route
-                )
+                has_transform = "-transform6f" in coordinate_route
                 write_color = write_node.outputs["Color"]
-                lightmap_color = (
-                    _connect_artist_write_layerbumpdot3(
-                        material=material,
-                        layer_documents=layer_documents,
+                write_uses_v4_8 = (
+                    _uses_vertex_color(layer)
+                    and bool(meshes)
+                    and all(
+                        _mesh_material_has_native_v4_8(mesh, material)
+                        for mesh in meshes
+                    )
+                )
+                if write_uses_v4_8:
+                    write_color, _ = _connect_v4_8_modulation(
                         nodes=nodes,
                         links=links,
-                        base_color_socket=write_color,
-                        meshes=meshes,
+                        principled=principled,
+                        image_node=write_node,
+                        diagnostic=False,
+                        use_alpha=False,
                     )
-                    if artist_lightmap_layers
-                    else None
-                )
-                if lightmap_color is not None:
-                    write_color = lightmap_color
+                    for link in tuple(principled.inputs["Alpha"].links):
+                        links.remove(link)
+                    principled.inputs["Alpha"].default_value = 1.0
                 _replace_input_link(
                     links,
                     principled.inputs["Base Color"],
@@ -2346,7 +2012,10 @@ def enable_bounded_native_material_previews(
                     coordinate_route
                 )
                 material["killzone_preview_transform_6f_applied"] = (
-                    bounded_axis_transform
+                    has_transform
+                )
+                material["killzone_preview_v4_8_modulation"] = (
+                    write_uses_v4_8
                 )
                 material["killzone_preview_alpha_test"] = int(
                     layer.get("alpha_test", 7)
@@ -2362,21 +2031,15 @@ def enable_bounded_native_material_previews(
                 material["killzone_shader_status"] = (
                     "Unlit "
                     + (
-                        "axis-transformed direct-UV "
-                        if bounded_axis_transform
+                        "transformed direct-UV "
+                        if has_transform
                         else "direct-UV "
                     )
                     + "WRITE preview with native alpha-test "
                     "semantics; native VU lighting and framebuffer state "
                     "remain unreconstructed"
                 )
-                if lightmap_color is not None:
-                    _mark_artist_write_layerbumpdot3(material)
-                    counts["write_layerbumpdot3"] = (
-                        counts.get("write_layerbumpdot3", 0) + 1
-                    )
-                else:
-                    counts["write"] += 1
+                counts["write"] += 1
                 continue
 
         if include_color_diagnostics:
@@ -2466,6 +2129,7 @@ def _connect_bounded_native_alphaadd_preview(
         principled=principled,
         image_node=image_node,
         diagnostic=False,
+        use_alpha=layer.get("alpha_source_mode") == 1,
     )
     alpha_test_mask = _native_alpha_test_mask(
         nodes=nodes,
@@ -2541,30 +2205,15 @@ def _mesh_material_has_native_v4_8(
     return mesh.color_attributes.get("Native V4-8") is not None
 
 
-def _mesh_material_native_v4_8_alpha_range(
+def _mesh_material_blend_weight_count(
     mesh: bpy.types.Mesh,
     material: bpy.types.Material,
-) -> tuple[int, int] | None:
+) -> int:
+    counts = mesh.get("killzone_material_blend_weight_count_json")
+    if not isinstance(counts, str):
+        return 0
     token = material.get("killzone_core_local_token")
-    encoded_ranges = mesh.get(
-        "killzone_material_v4_8_alpha_range_json"
-    )
-    if not isinstance(token, str) or not isinstance(encoded_ranges, str):
-        return None
-    ranges = json.loads(encoded_ranges)
-    raw_range = ranges.get(token)
-    if not (
-        isinstance(raw_range, list)
-        and len(raw_range) == 2
-        and all(type(value) is int for value in raw_range)
-        and 0 <= raw_range[0] <= raw_range[1] <= 0xFF
-    ):
-        if raw_range is None:
-            return None
-        raise ValueError(
-            "Per-material Native V4-8 alpha range must contain two bytes"
-        )
-    return raw_range[0], raw_range[1]
+    return int(json.loads(counts).get(token, 0))
 
 
 def create_native_materials(
@@ -2656,147 +2305,6 @@ def _create_level_materials(
     )
 
 
-def _build_resource_mesh(
-    node: NativeStaticResourceNode,
-    materials_by_token: dict[int, bpy.types.Material],
-    fallback_material: bpy.types.Material,
-    *,
-    transform: Matrix | None = None,
-) -> tuple[bpy.types.Mesh, int]:
-    """Build one static leaf mesh, optionally baking in ``transform``."""
-
-    resource = node.regular
-    if resource is None:
-        raise ValueError("Only regular static leaves can create Blender meshes")
-
-    positions: list[tuple[float, float, float]] = []
-    normals: list[tuple[float, float, float]] = []
-    colors: list[tuple[int, int, int, int] | None] = []
-    coordinates: list[tuple[tuple[float, float], ...]] = []
-    adc_values: list[bool] = []
-    triangles: list[tuple[int, int, int]] = []
-    material_ids: list[int] = []
-    material_v4_8_presence: dict[int, bool] = {}
-    material_v4_8_alpha_ranges: dict[int, tuple[int, int]] = {}
-
-    for packet in resource.packets:
-        base = len(positions)
-        for vertex in packet.vertices:
-            positions.append(vertex.position)
-            normals.append(vertex.normal)
-            colors.append(vertex.color)
-            coordinates.append(vertex.coordinates)
-            adc_values.append(vertex.adc)
-        material_id = resource.records[packet.mesh_record_index].material_id
-        packet_colors = tuple(
-            vertex.color
-            for vertex in packet.vertices
-            if vertex.color is not None
-        )
-        packet_has_v4_8 = len(packet_colors) == len(packet.vertices)
-        if material_id in material_v4_8_presence:
-            material_v4_8_presence[material_id] = (
-                material_v4_8_presence[material_id]
-                and packet_has_v4_8
-            )
-        else:
-            material_v4_8_presence[material_id] = packet_has_v4_8
-        if packet_colors:
-            packet_alpha_min = min(color[3] for color in packet_colors)
-            packet_alpha_max = max(color[3] for color in packet_colors)
-            previous_range = material_v4_8_alpha_ranges.get(material_id)
-            material_v4_8_alpha_ranges[material_id] = (
-                (
-                    packet_alpha_min,
-                    packet_alpha_max,
-                )
-                if previous_range is None
-                else (
-                    min(previous_range[0], packet_alpha_min),
-                    max(previous_range[1], packet_alpha_max),
-                )
-            )
-        triangles.extend(
-            (base + first, base + second, base + third)
-            for first, second, third in packet.triangles
-        )
-        material_ids.extend((material_id,) * len(packet.triangles))
-
-    if transform is not None:
-        normal_transform = transform.to_3x3()
-        positions = [
-            tuple(transform @ Vector(position)) for position in positions
-        ]
-        normals = [
-            tuple((normal_transform @ Vector(normal)).normalized())
-            for normal in normals
-        ]
-
-    mesh, winding_corrections, uv_count = build_native_mesh(
-        f"Static 0x{node.object_id:08X} "
-        f"[{node.key.section_offset:06X}:{node.key.object_index}]",
-        positions=positions,
-        normals=normals,
-        triangles=triangles,
-        material_ids=material_ids,
-        materials_by_token=materials_by_token,
-        fallback_material=fallback_material,
-        coordinates=coordinates,
-        colors=colors,
-    )
-    set_attribute_values(mesh, "killzone_adc", "BOOLEAN", "POINT", adc_values)
-    mesh["killzone_material_v4_8_presence_json"] = json.dumps(
-        {
-            f"0x{material_id:08X}": present
-            for material_id, present in sorted(
-                material_v4_8_presence.items()
-            )
-        },
-        separators=(",", ":"),
-    )
-    mesh["killzone_material_v4_8_alpha_range_json"] = json.dumps(
-        {
-            f"0x{material_id:08X}": list(alpha_range)
-            for material_id, alpha_range in sorted(
-                material_v4_8_alpha_ranges.items()
-            )
-        },
-        separators=(",", ":"),
-    )
-
-    mesh["killzone_object_id"] = f"0x{node.object_id:08X}"
-    mesh["killzone_section_offset"] = node.key.section_offset
-    mesh["killzone_object_index"] = node.key.object_index
-    mesh["killzone_packet_count"] = len(resource.packets)
-    mesh["killzone_triangle_count"] = resource.triangle_count
-    mesh["killzone_uv_layer_count"] = uv_count
-    mesh["killzone_winding_corrections"] = winding_corrections
-    mesh["killzone_packet_shapes"] = str(
-        sorted({packet.tail_opcodes for packet in resource.packets})
-    )
-    return mesh, winding_corrections
-
-
-def _object_color(
-    occurrence: NativeStaticOccurrence,
-    object_id: int,
-) -> tuple[float, float, float, float]:
-    variation = ((object_id >> 4) & 0xFF) / 255.0
-    if occurrence.path == "direct":
-        return (
-            0.72 + 0.2 * variation,
-            0.24 + 0.18 * variation,
-            0.06,
-            1.0,
-        )
-    return (
-        0.04,
-        0.32 + 0.22 * variation,
-        0.72 + 0.2 * variation,
-        1.0,
-    )
-
-
 def import_native_level_data(
     context: bpy.types.Context,
     level: NativeLevel,
@@ -2822,21 +2330,31 @@ def import_native_level_data(
     root_collection = bpy.data.collections.new(
         f"Killzone {display_name}"
     )
-    direct_collection = bpy.data.collections.new("Direct World (identity)")
     props_collection = bpy.data.collections.new("Props")
     instance_collection = bpy.data.collections.new("Static Instances")
     collision_instance_collection = bpy.data.collections.new(
         "Collision Mesh Instances"
     )
-    animated_instance_collection = bpy.data.collections.new(
-        "Animated Skinned Instances (metadata only)"
-    )
+    states_collection = bpy.data.collections.new("Other States")
+    unplaced_collection = bpy.data.collections.new("Models Without A Place")
+    areas_collection = bpy.data.collections.new("Lights And Areas")
     scene_collection.children.link(root_collection)
-    root_collection.children.link(direct_collection)
+    if level.zones.sky is not None:
+        # First, because Blender draws surfaces at the same depth in the order
+        # of their collections, and the sky lies behind everything.
+        sky_collection = bpy.data.collections.new("Sky")
+        root_collection.children.link(sky_collection)
+    else:
+        sky_collection = None
     root_collection.children.link(props_collection)
     props_collection.children.link(instance_collection)
     props_collection.children.link(collision_instance_collection)
-    props_collection.children.link(animated_instance_collection)
+    for collection in (
+        states_collection,
+        unplaced_collection,
+        areas_collection,
+    ):
+        root_collection.children.link(collection)
     set_native_import_provenance(
         root_collection,
         product="native-map-placement",
@@ -2858,11 +2376,8 @@ def import_native_level_data(
     root_collection["killzone_resource_root_count"] = len(
         level.render_plan.roots
     )
-    root_collection["killzone_direct_root_count"] = len(
-        level.render_plan.direct_roots
-    )
-    root_collection["killzone_direct_triangle_count"] = (
-        level.render_plan.direct_triangle_count
+    root_collection["killzone_unplaced_root_count"] = len(
+        level.render_plan.unplaced_roots
     )
     root_collection["killzone_instance_triangle_count"] = (
         level.render_plan.instance_triangle_count
@@ -2914,10 +2429,20 @@ def import_native_level_data(
     root_collection["killzone_animated_prop_count"] = len(
         level.skinned_instances
     )
+    placed_count = sum(not placed.state for placed in level.placed_models)
+    root_collection["killzone_placed_model_count"] = placed_count
+    root_collection["killzone_placed_model_count_by_role_json"] = json.dumps(
+        Counter(
+            placed.role for placed in level.placed_models if not placed.state
+        ),
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    root_collection["killzone_other_state_count"] = (
+        len(level.placed_models) - placed_count
+    )
     root_collection["killzone_prop_count"] = (
-        len(level.instances)
-        + len(level.collision_instances)
-        + len(level.skinned_instances)
+        len(level.instances) + len(level.collision_instances) + placed_count
     )
     root_collection["killzone_null_static_prop_count"] = sum(
         instance.resource_key is None for instance in level.instances
@@ -2940,8 +2465,7 @@ def import_native_level_data(
     )
     root_collection["killzone_textures_imported"] = import_textures
 
-    resources_by_key = {node.key: node for node in level.resources}
-    fallback_material = _diagnostic_material()
+    fallback_material = native_level_diagnostic_material()
     materials_by_token, images_by_token = _create_level_materials(
         level,
         level_path=level_path,
@@ -2951,375 +2475,59 @@ def import_native_level_data(
     timings["materials_and_images"] = time.perf_counter() - phase_start
     phase_start = time.perf_counter()
     report(0.45)
-    occurrence_total = max(
-        1,
-        len(level.render_plan.direct_occurrences)
-        + len(level.render_plan.instance_occurrences),
+
+    builder = NativeLevelObjects(
+        level,
+        sky_collection=sky_collection,
+        materials_by_token=materials_by_token,
+        fallback_material=fallback_material,
+        report=lambda fraction: report(0.45 + 0.5 * fraction),
     )
-    mesh_cache: dict[NativeObjectKey, bpy.types.Mesh] = {}
-    winding_corrections = 0
-    objects: list[bpy.types.Object] = []
-    static_instance_objects: list[bpy.types.Object] = []
-    collision_instance_objects: list[bpy.types.Object] = []
-    animated_instance_objects: list[bpy.types.Object] = []
-
-    def mesh_for(
-        node: NativeStaticResourceNode,
-    ) -> bpy.types.Mesh:
-        nonlocal winding_corrections
-        if len(objects) % 64 == 0:
-            report(0.45 + 0.5 * min(1.0, len(objects) / occurrence_total))
-        mesh = mesh_cache.get(node.key)
-        if mesh is None:
-            mesh, corrections = _build_resource_mesh(
-                node,
-                materials_by_token,
-                fallback_material,
-            )
-            mesh_cache[node.key] = mesh
-            winding_corrections += corrections
-        return mesh
-
-    for occurrence_index, occurrence in enumerate(
-        level.render_plan.direct_occurrences
-    ):
-        node = resources_by_key[occurrence.leaf_key]
-        obj = bpy.data.objects.new(
-            f"Direct {occurrence_index:04d} "
-            f"0x{node.object_id:08X}",
-            mesh_for(node),
-        )
-        obj.matrix_world = _object_matrix(occurrence.matrix)
-        obj.color = _object_color(occurrence, node.object_id)
-        obj["killzone_path"] = "direct"
-        obj["killzone_occurrence_kind"] = "implicit-direct-world"
-        obj["killzone_explicit_instance"] = False
-        obj["killzone_leaf_object_id"] = f"0x{node.object_id:08X}"
-        obj["killzone_leaf_section_offset"] = node.key.section_offset
-        obj["killzone_leaf_object_index"] = node.key.object_index
-        obj["killzone_source_section_offset"] = (
-            occurrence.source_key.section_offset
-        )
-        obj["killzone_source_object_index"] = (
-            occurrence.source_key.object_index
-        )
-        direct_collection.objects.link(obj)
-        objects.append(obj)
-
-    occurrences_by_instance: dict[
+    plan = level.render_plan
+    scenery: dict[
         NativeObjectKey, list[tuple[int, NativeStaticOccurrence]]
     ] = {}
-    direct_count = len(level.render_plan.direct_occurrences)
+    placed_parts: dict[
+        tuple[NativeObjectKey, str], list[tuple[int, NativeStaticOccurrence]]
+    ] = {}
     for index, occurrence in enumerate(
-        level.render_plan.instance_occurrences,
-        start=direct_count,
+        plan.instance_occurrences + plan.alternate_occurrences
     ):
         if occurrence.instance_key is None:
-            raise ValueError(
-                "Authored visual occurrence has no instance key"
-            )
-        occurrences_by_instance.setdefault(
-            occurrence.instance_key, []
-        ).append((index, occurrence))
-
-    for instance in level.instances:
-        instance_occurrences = occurrences_by_instance.pop(
-            instance.key, []
-        )
-        resource = (
-            None
-            if instance.resource_key is None
-            else resources_by_key[instance.resource_key]
-        )
-        if len(instance_occurrences) == 1:
-            if resource is None:
-                raise ValueError(
-                    "Static instance occurrence has no resolved resource"
-                )
-            occurrence_index, occurrence = instance_occurrences[0]
-            node = resources_by_key[occurrence.leaf_key]
-            owner = bpy.data.objects.new(
-                instance.name
-                or f"Static Prop 0x{instance.object_id:08X}",
-                mesh_for(node),
-            )
-            instance_collection.objects.link(owner)
-            owner.matrix_world = _object_matrix(instance.matrix)
-            owner.color = _object_color(occurrence, node.object_id)
-            owner["killzone_path"] = "instance"
-            owner["killzone_render_role"] = (
-                "authored-single-leaf-static-occurrence"
-            )
-            _set_instance_source_properties(
-                owner,
-                instance,
-                serialized_type="StaticMeshInstance",
-            )
-            owner["killzone_resource_status"] = "resolved"
-            owner["killzone_resource_kind"] = resource.kind
-            _set_reference_key_properties(
-                owner,
-                "killzone_resource",
-                resource.key,
-            )
-            owner["killzone_selected_leaf_count"] = 1
-            owner["killzone_leaf_object_id"] = (
-                f"0x{node.object_id:08X}"
-            )
-            owner["killzone_leaf_section_offset"] = (
-                node.key.section_offset
-            )
-            owner["killzone_leaf_object_index"] = node.key.object_index
-            owner["killzone_source_section_offset"] = (
-                occurrence.source_key.section_offset
-            )
-            owner["killzone_source_object_index"] = (
-                occurrence.source_key.object_index
-            )
-            owner["killzone_render_occurrence_index"] = occurrence_index
-            static_instance_objects.append(owner)
-            objects.append(owner)
-            continue
-
-        owner = bpy.data.objects.new(
-            instance.name
-            or f"Static Prop 0x{instance.object_id:08X}",
-            None,
-        )
-        owner.empty_display_type = "PLAIN_AXES"
-        instance_collection.objects.link(owner)
-        owner.matrix_world = _object_matrix(instance.matrix)
-        owner["killzone_path"] = "instance-owner"
-        _set_instance_source_properties(
-            owner,
-            instance,
-            serialized_type="StaticMeshInstance",
-        )
-        if instance.resource_key is None:
-            owner["killzone_resource_status"] = "null"
-            owner["killzone_selected_leaf_count"] = 0
+            raise ValueError("Authored visual occurrence has no instance key")
+        if occurrence.path in ("placed", "alternate"):
+            key = occurrence.instance_key, occurrence.state
+            placed_parts.setdefault(key, []).append((index, occurrence))
         else:
-            owner["killzone_resource_status"] = "resolved"
-            owner["killzone_resource_kind"] = resource.kind
-            _set_reference_key_properties(
-                owner,
-                "killzone_resource",
-                resource.key,
+            scenery.setdefault(occurrence.instance_key, []).append(
+                (index, occurrence)
             )
-        owner["killzone_selected_leaf_count"] = len(instance_occurrences)
-        static_instance_objects.append(owner)
-
-        for occurrence_index, occurrence in instance_occurrences:
-            node = resources_by_key[occurrence.leaf_key]
-            obj = bpy.data.objects.new(
-                f"Instance {occurrence_index:04d} "
-                f"0x{node.object_id:08X}",
-                mesh_for(node),
-            )
-            obj.parent = owner
-            obj.matrix_parent_inverse = Matrix.Identity(4)
-            obj.matrix_world = owner.matrix_world.copy()
-            obj.color = _object_color(occurrence, node.object_id)
-            obj["killzone_path"] = "instance"
-            obj["killzone_occurrence_kind"] = "static-instance-leaf"
-            obj["killzone_explicit_instance"] = True
-            obj["killzone_leaf_object_id"] = f"0x{node.object_id:08X}"
-            obj["killzone_leaf_section_offset"] = node.key.section_offset
-            obj["killzone_leaf_object_index"] = node.key.object_index
-            obj["killzone_source_section_offset"] = (
-                occurrence.source_key.section_offset
-            )
-            obj["killzone_source_object_index"] = (
-                occurrence.source_key.object_index
-            )
-            obj["killzone_instance_section_offset"] = (
-                instance.key.section_offset
-            )
-            obj["killzone_instance_object_index"] = (
-                instance.key.object_index
-            )
-            instance_collection.objects.link(obj)
-            objects.append(obj)
-
-    for instance in level.collision_instances:
-        instance_occurrences = occurrences_by_instance.pop(
-            instance.key, []
-        )
-        resource = resources_by_key[instance.resource_key]
-        if len(instance_occurrences) == 1:
-            occurrence_index, occurrence = instance_occurrences[0]
-            node = resources_by_key[occurrence.leaf_key]
-            owner = bpy.data.objects.new(
-                instance.name
-                or f"Collision Prop 0x{instance.object_id:08X}",
-                mesh_for(node),
-            )
-            collision_instance_collection.objects.link(owner)
-            owner.matrix_world = _object_matrix(instance.matrix)
-            owner.color = _object_color(occurrence, node.object_id)
-            owner["killzone_path"] = "collision-instance"
-            owner["killzone_render_role"] = (
-                "authored-single-leaf-collision-mesh-occurrence"
-            )
-            _set_instance_source_properties(
-                owner,
-                instance,
-                serialized_type="CollisionMeshInstance",
-            )
-            _set_collision_instance_properties(owner, instance)
-            owner["killzone_resource_status"] = "resolved"
-            owner["killzone_resource_kind"] = resource.kind
-            _set_reference_key_properties(
-                owner,
-                "killzone_resource",
-                resource.key,
-            )
-            owner["killzone_selected_leaf_count"] = 1
-            owner["killzone_leaf_object_id"] = (
-                f"0x{node.object_id:08X}"
-            )
-            owner["killzone_leaf_section_offset"] = (
-                node.key.section_offset
-            )
-            owner["killzone_leaf_object_index"] = node.key.object_index
-            owner["killzone_source_section_offset"] = (
-                occurrence.source_key.section_offset
-            )
-            owner["killzone_source_object_index"] = (
-                occurrence.source_key.object_index
-            )
-            owner["killzone_render_occurrence_index"] = occurrence_index
-            collision_instance_objects.append(owner)
-            objects.append(owner)
-            continue
-
-        if not instance_occurrences:
-            raise ValueError(
-                "Collision mesh instance has no render occurrence"
-            )
-        owner = bpy.data.objects.new(
-            instance.name
-            or f"Collision Prop 0x{instance.object_id:08X}",
-            None,
-        )
-        owner.empty_display_type = "PLAIN_AXES"
-        collision_instance_collection.objects.link(owner)
-        owner.matrix_world = _object_matrix(instance.matrix)
-        owner["killzone_path"] = "collision-instance-owner"
-        _set_instance_source_properties(
-            owner,
-            instance,
-            serialized_type="CollisionMeshInstance",
-        )
-        _set_collision_instance_properties(owner, instance)
-        owner["killzone_resource_status"] = "resolved"
-        owner["killzone_resource_kind"] = resource.kind
-        _set_reference_key_properties(
-            owner,
-            "killzone_resource",
-            resource.key,
-        )
-        owner["killzone_selected_leaf_count"] = len(instance_occurrences)
-        collision_instance_objects.append(owner)
-
-        for occurrence_index, occurrence in instance_occurrences:
-            node = resources_by_key[occurrence.leaf_key]
-            obj = bpy.data.objects.new(
-                f"Collision Instance {occurrence_index:04d} "
-                f"0x{node.object_id:08X}",
-                mesh_for(node),
-            )
-            obj.parent = owner
-            obj.matrix_parent_inverse = Matrix.Identity(4)
-            obj.matrix_world = owner.matrix_world.copy()
-            obj.color = _object_color(occurrence, node.object_id)
-            obj["killzone_path"] = "collision-instance"
-            obj["killzone_occurrence_kind"] = (
-                "collision-mesh-instance-leaf"
-            )
-            obj["killzone_explicit_instance"] = True
-            obj["killzone_leaf_object_id"] = f"0x{node.object_id:08X}"
-            obj["killzone_leaf_section_offset"] = node.key.section_offset
-            obj["killzone_leaf_object_index"] = node.key.object_index
-            obj["killzone_source_section_offset"] = (
-                occurrence.source_key.section_offset
-            )
-            obj["killzone_source_object_index"] = (
-                occurrence.source_key.object_index
-            )
-            obj["killzone_instance_section_offset"] = (
-                instance.key.section_offset
-            )
-            obj["killzone_instance_object_index"] = (
-                instance.key.object_index
-            )
-            collision_instance_collection.objects.link(obj)
-            objects.append(obj)
-
-    if occurrences_by_instance:
+    if not set(scenery) <= {
+        instance.key
+        for instance in (*level.instances, *level.collision_instances)
+    }:
         raise ValueError(
             "Static render plan references unknown visual instance keys"
         )
-
-    for instance in level.skinned_instances:
-        owner = bpy.data.objects.new(
-            instance.name
-            or f"Animated Prop 0x{instance.object_id:08X}",
-            None,
-        )
-        owner.empty_display_type = "ARROWS"
-        owner.matrix_world = _object_matrix(instance.matrix)
-        owner["killzone_path"] = "animated-instance-owner"
-        _set_instance_source_properties(
-            owner,
-            instance,
-            serialized_type="SimpleAnimatingSkinnedMeshInstance",
-        )
-        owner["killzone_geometry_status"] = (
-            "metadata-only-skinned-geometry-not-decoded"
-        )
-        owner["killzone_resource_type"] = instance.resource_type
-        _set_reference_key_properties(
-            owner,
-            "killzone_resource",
-            instance.resource_key,
-        )
-        owner["killzone_default_animation_token"] = (
-            f"0x{instance.default_animation_token:08X}"
-        )
-        _set_reference_key_properties(
-            owner,
-            "killzone_default_animation",
-            instance.default_animation_key,
-        )
-        owner["killzone_blend_shape_animation_token"] = (
-            f"0x{instance.blend_shape_animation_token:08X}"
-        )
-        if instance.parent_key is None:
-            owner["killzone_parenting_status"] = "no-parent"
-        else:
-            owner["killzone_parenting_status"] = (
-                "reference-preserved-composition-order-unresolved"
-            )
-            _set_reference_key_properties(
-                owner,
-                "killzone_parent",
-                instance.parent_key,
-            )
-        animated_instance_collection.objects.link(owner)
-        animated_instance_objects.append(owner)
-
-    if len(static_instance_objects) != len(level.instances):
-        raise ValueError(
-            "Blender static occurrence-owner count disagrees with source"
-        )
-    if len(collision_instance_objects) != len(
-        level.collision_instances
-    ):
-        raise ValueError(
-            "Blender collision-mesh occurrence-owner count disagrees "
-            "with source"
-        )
+    static_instance_objects = builder.add_scenery(
+        level.instances, scenery, instance_collection
+    )
+    collision_instance_objects = builder.add_scenery(
+        level.collision_instances, scenery, collision_instance_collection
+    )
+    placed_objects, state_objects = builder.add_placed_models(
+        props_collection, states_collection, placed_parts
+    )
+    unplaced_objects = builder.add_unplaced(unplaced_collection)
+    grass_objects = builder.add_grass(
+        props_collection, states_collection, unplaced_collection
+    )
+    sky = builder.finish_sky()
+    objects = builder.objects
+    area_counts = add_native_zones(level, root_collection, areas_collection)
+    exclude_collections(
+        context, (states_collection, unplaced_collection, areas_collection)
+    )
 
     timings["meshes_and_objects"] = time.perf_counter() - phase_start
     phase_start = time.perf_counter()
@@ -3329,25 +2537,44 @@ def import_native_level_data(
         objects,
         include_write=import_textures,
         include_color_diagnostics=import_textures,
-        artist_lightmap_layers=(
-            import_textures and material_options.artist_lightmap_layers
-        ),
+        compose_layers=import_textures and material_options.compose_layers,
         artist_fallback=import_textures and material_options.artist_fallback,
+        has_zone_light=True,
     )
-    root_collection["killzone_unique_leaf_mesh_count"] = len(mesh_cache)
+    if sky is not None:
+        builder.finish_sky_materials(sky["killzone_sky_scale"])
+    root_collection["killzone_unique_leaf_mesh_count"] = (
+        builder.unique_mesh_count
+    )
+    visible_triangle_count = sum(
+        len(obj.data.polygons)
+        for obj in objects
+        if obj["killzone_path"]
+        not in ("alternate", "unplaced", "grass-model")
+    )
+    visible_triangle_count += builder.grass_triangle_count
+    root_collection["killzone_visible_triangle_count"] = visible_triangle_count
+    root_collection["killzone_grass_clump_count"] = sum(
+        len(grass.clumps) for grass in level.grass
+    )
+    root_collection["killzone_light_count"] = area_counts["Lights"]
+    root_collection["killzone_light_area_count"] = area_counts["Light Areas"]
+    root_collection["killzone_fog_area_count"] = area_counts["Fog Areas"]
     root_collection["killzone_static_instance_owner_count"] = len(
         static_instance_objects
     )
     root_collection["killzone_collision_mesh_instance_owner_count"] = len(
         collision_instance_objects
     )
-    root_collection["killzone_winding_corrections"] = winding_corrections
+    root_collection["killzone_winding_corrections"] = (
+        builder.winding_corrections
+    )
     root_collection["killzone_decoded_image_count"] = len(images_by_token)
     root_collection["killzone_bounded_alphaadd_preview_count"] = (
         preview_counts["alphaadd"]
     )
-    root_collection["killzone_bounded_layerbumpdot3_preview_count"] = (
-        preview_counts.get("layerbumpdot3", 0)
+    root_collection["killzone_composed_preview_count"] = (
+        preview_counts.get("composed", 0)
     )
     root_collection["killzone_maskedwrite_foliage_preview_count"] = (
         preview_counts.get("maskedwrite", 0)
@@ -3358,9 +2585,6 @@ def import_native_level_data(
     )
     root_collection["killzone_visible_material_preview_count"] = sum(
         preview_counts.values()
-    )
-    root_collection["killzone_artist_lightmap_preview_count"] = (
-        preview_counts.get("write_layerbumpdot3", 0)
     )
     root_collection["killzone_artist_fallback_preview_count"] = (
         preview_counts.get("fallback", 0)
@@ -3374,17 +2598,21 @@ def import_native_level_data(
     return NativeLevelImportResult(
         level=level,
         root_collection=root_collection,
-        direct_collection=direct_collection,
         props_collection=props_collection,
         instance_collection=instance_collection,
         collision_instance_collection=collision_instance_collection,
-        animated_instance_collection=animated_instance_collection,
         objects=tuple(objects),
         static_instance_objects=tuple(static_instance_objects),
         collision_instance_objects=tuple(collision_instance_objects),
-        animated_instance_objects=tuple(animated_instance_objects),
-        unique_mesh_count=len(mesh_cache),
-        winding_corrections=winding_corrections,
+        placed_objects=tuple(placed_objects),
+        state_objects=tuple(state_objects),
+        unplaced_objects=tuple(unplaced_objects),
+        grass_objects=tuple(grass_objects),
+        sky_collection=sky_collection,
+        sky_object=sky,
+        visible_triangle_count=visible_triangle_count,
+        unique_mesh_count=builder.unique_mesh_count,
+        winding_corrections=builder.winding_corrections,
         native_material_count=len(materials_by_token),
         decoded_image_count=len(images_by_token),
         material_preview_counts=preview_counts,

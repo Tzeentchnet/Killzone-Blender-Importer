@@ -7,11 +7,11 @@ from dataclasses import dataclass
 import hashlib
 from pathlib import Path
 
-from .archive_source import KillzoneArchiveSource
 from .core_format import CoreHeader
 from .errors import CoreFormatError
+from .native_core_files import read_native_core_files
+from .native_core_sections import validate_native_corestream
 from .native_level import (
-    CORE_STREAM_MAGIC,
     NativeCoreSection,
     NativeObjectKey,
     NativeStaticRenderPlan,
@@ -52,17 +52,6 @@ class NativeStaticModel:
     source_corestream_sha256: str
 
 
-def _validate_corestream(corestream_data: bytes) -> None:
-    if len(corestream_data) < 0x40:
-        raise CoreFormatError("Native static model CoreStream header is truncated")
-    if corestream_data[: len(CORE_STREAM_MAGIC)] != CORE_STREAM_MAGIC:
-        raise CoreFormatError("Native static model CoreStream magic is invalid")
-    if any(corestream_data[len(CORE_STREAM_MAGIC) : 0x40]):
-        raise CoreFormatError(
-            "Native static model CoreStream reserved header bytes are non-zero"
-        )
-
-
 def _select_root(
     resources: tuple[NativeStaticResourceNode, ...],
     root_token: int | None,
@@ -91,12 +80,13 @@ def parse_native_static_model(
     corestream_data: bytes,
     *,
     root_token: int | None = None,
+    glow_palette: bytes = b"",
 ) -> NativeStaticModel:
-    _validate_corestream(corestream_data)
     header, sections = parse_native_core_sections(
         core_data,
         len(corestream_data),
     )
+    validate_native_corestream(header, corestream_data)
     objects = tuple(obj for section in sections for obj in section.objects)
     static_objects = collapse_equivalent_mesh_resources(
         objects,
@@ -127,6 +117,7 @@ def parse_native_static_model(
         objects,
         corestream_data,
         material_tokens,
+        glow_palette=glow_palette,
     )
     textures = material_set.textures
     logical_textures = material_set.logical_textures
@@ -172,35 +163,13 @@ def load_native_static_model(
     *,
     root_token: int | None = None,
 ) -> NativeStaticModel:
-    normalized_path = model_path.casefold()
-    with KillzoneArchiveSource(source_path) as source:
-        catalog = source.load_catalog()
-        entries_by_path = {
-            entry.path.as_posix().casefold(): entry
-            for entry in catalog.entries
-        }
-        entry = entries_by_path.get(normalized_path)
-        if entry is None:
-            raise CoreFormatError(
-                f"Native static model Core is not in the catalog: {model_path}"
-            )
-        stream_path = entry.path.with_suffix(".corestream").as_posix()
-        stream_entry = entries_by_path.get(stream_path.casefold())
-        if stream_entry is None:
-            raise CoreFormatError(
-                f"Native static model CoreStream is missing: {stream_path}"
-            )
-        core_data = source.read_entry_range(entry, 0, entry.size)
-        corestream_data = source.read_entry_range(
-            stream_entry,
-            0,
-            stream_entry.size,
-        )
+    files = read_native_core_files(source_path, model_path)
     try:
         return parse_native_static_model(
-            core_data,
-            corestream_data,
+            files.core,
+            files.corestream,
             root_token=root_token,
+            glow_palette=files.glow_palette,
         )
     except CoreFormatError as exc:
         raise CoreFormatError(f"{model_path}: {exc}") from exc

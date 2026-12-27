@@ -26,31 +26,30 @@ from game-format parsers.
   native data containers.
 - Strict parsing and deterministic JSON reporting of the native `FILES.DAT`
   name and entry catalog.
-- Weapon model names read from `WeaponModelSetResource` records.
-- Strict, read-only import of the 19 proven self-contained native background
-  textures from an authorized ISO or extracted DAT directory.
-- Strict, read-only experimental import of the default-LOD static render graph
-  from all 47 native level Core/CoreStream pairs.
+- Weapon, character, and menu picture names read from their resources.
+- Strict, read-only import of the 19 loading screens and 137 named pictures of
+  the main menu from an authorized ISO or extracted DAT directory.
+- Strict, read-only import of everything that the 47 native levels place, at the
+  first level of detail: scenery, pickups, destructible, animated, and other
+  objects, grass, lights, light and fog areas, and the sky.
 - Strict parsing of all 13,891 variant-5 Texture definitions and 13,718
   Core-local logical tokens across all 111 Texture-bearing Cores, plus all 85
-  level AnimatedTextures and the 11,870 Materials selected by the default-LOD
-  static scene.
+  level AnimatedTextures and the 12,342 Materials that the objects of the levels
+  use.
 - Structural native Material assignment in Blender with variable-length layer
   parsing; exact `INDEX_4`, `INDEX_8`, `ALPHA_4`, and `ALPHA_8` indexed
-  decoding; packed `RGBA_8888` and `RGB_888`; and explicit unresolved nodes
-  for dynamic GLOW palettes and invalid resources.
-- Map and model imports connect labeled `WRITE`, bounded V4-8
-  `ALPHAADD`, `ALPHAADD + LAYERBUMPDOT3`, and diagnostic
-  `MASKEDWRITE + ALPHAADD` previews when their strict gates pass. Other
-  selected providers may use a labeled decoded-color diagnostic; unresolved
-  composition remains explicit.
+  decoding; `GLOW_8` with the game's palette; packed `RGBA_8888` and
+  `RGB_888`; and explicit unresolved nodes for invalid resources.
+- Map and model imports combine all layers of a Material with the game's blend
+  equations, including the light of the object, vertex colors, blend weights,
+  alpha tests, and fog. Layers that cannot be shown are listed with the reason.
 - Corpus-verified DMA/VIF decoding of 9,327 regular static resources and
   164,630 packets across all 18 packet-tail shapes, including signed
   positions, packed normals/ADC, UV0/UV1, V4-8 vertex data, and preserved
   terminal auxiliary bytes.
 - Host-corrected static and skinned UV import preserves direct UV layers and
-  authored repeat-tile offsets, with a bounded axis-aligned subset of the
-  serialized six-float material transform.
+  authored repeat-tile offsets, with the serialized six-float material
+  transform.
 - Independently reproduced format evidence for generic Core typed sections,
   object-owned CoreStream ranges, material references, 29,680 skinned DMA/VIF
   packets, exact skinned quantization, direct selector-to-bone lookup, packed
@@ -72,9 +71,9 @@ from game-format parsers.
   updates, ring submission, queue keys, and sort-descriptor packing.
 - Runtime-verified static dual-UV routing, cubic-light vertex RGB, and exact GS
   state for one attribution-bounded three-pass material family.
-- A verified level render-resource graph with ordinary static instances,
-  11,970 collision-backed visual instances, and 753 remaining
-  identity-placed direct-world roots.
+- A verified level render-resource graph with 21,762 ordinary static instances,
+  11,970 collision-backed visual instances, and 3,307 other placed objects. 11
+  of 5,896 resource roots have no object that places them.
 - Headless tests against Blender 5.2, run in continuous integration.
 
 The bundle coordinate convention is right-handed, Z-up, -Y-forward, in meters.
@@ -87,13 +86,11 @@ The native catalog, Core header, generic typed-section framing, object
 directories, object-owned CoreStream ranges, standalone and embedded Texture
 layouts, regular static material bindings, embedded static meshes, and regular
 skinned packet topology are now measured. The implemented add-on imports the
-proven standalone textures and the complete default-LOD static render graph
-from all 47 level Cores. The workspace also exposes a standalone read-only
-skinned-model and animation importer. Static geometry is split into
-identity-placed direct-world and matrix-placed instance collections, with
-shared Blender meshes for repeated leaves. Selected native Materials are
-assigned per face; their serialized layers and texture dependencies are
-represented as inspectable nodes.
+proven standalone textures and everything that the 47 level Cores place, with
+shared Blender meshes for repeated leaves, and exposes a standalone read-only
+skinned-model and animation importer. Selected native Materials are assigned per
+face; their serialized layers and texture dependencies are represented as
+inspectable nodes.
 
 The skinned geometry kernel, quantization, normals, one-weight transform-group
 semantics, direct selector-to-source-bone lookup, Skeleton hierarchy, and live
@@ -112,21 +109,18 @@ All 11 shared decal policies are preserved from
 vertices are runtime state rather than serialized level objects. Native level
 imports therefore do not fabricate projected decals. Static card-like meshes
 in a level import are not evidence of the runtime decal system.
-Exact static VU processing, native coordinate and front-face conventions,
-generated coordinate equations, rotated or sheared optional-transform
-multiplication, full material composition beyond the bounded policies, the
-artistic source of dynamic GLOW palettes, the semantic role of serialized
-temporary transforms, collision relationships, and general edited-object
-serialization remain unresolved. The standalone skinned importer treats the
+Generated coordinate equations and reflections, the expressions of faces, the
+semantic role of serialized temporary transforms, portals and visibility,
+collision relationships, and general edited-object serialization remain
+unresolved. The standalone skinned importer treats the
 temporary transforms as row-vector global inverse-bind matrices, transposes
 and inverts them for a candidate Blender rest pose, and records that
 interpretation on the armature; this is a diagnostic conversion rather than a
-claim about the final runtime bind equation. The static importer uses
-diagnostic object colors and a normal-guided winding correction. Proven direct
-UV routes and narrowly admitted material families can drive visible preview
-output, but every preview retains its exact, bounded, artist-approximation, or
-unresolved status. This does not claim reconstructed final game materials or a
-proven front-face convention. This add-on does **not** invent missing
+claim about the final runtime bind equation. The static importer uses a
+normal-guided winding correction. Most triangles need it: where the game draws
+both sides, the stored direction is close to random. Visible materials are
+labeled as complete, incomplete, artist approximations, or unresolved. This
+add-on does **not** invent missing
 conversions, animation data, or native encoders.
 
 An original blob referenced by a bundle is verified and copied unchanged. If a
@@ -248,14 +242,15 @@ first. The observed leading serialized types are:
 | Other measured leading types | 8 |
 
 These counts classify only the first serialized object and are not object or
-mesh counts. Generic typed sections can now locate many later objects, but
-unclassified sections and unknown object fields remain opaque.
+mesh counts. The reader described next returns all 21,673 sections with their 189
+types. Objects of types that no parser needs remain opaque.
 
 ### Generic Core object directories
 
-A validated typed section starts with five `u32` values followed by its
-property descriptors, a fixed `{1, 1}` prefix, and 32-byte object-directory
-entries:
+The sections of a Core follow each other with nothing in between, and the word
+`0xFFFFFFFF` ends the last one. `parse_native_core_sections` starts at the first
+and goes from each section's end to the next, so a gap is an error. Each starts
+with:
 
 ```text
 u32 data_offset
@@ -263,28 +258,65 @@ u32 type_string_index
 u32 object_count
 u32 inheritance_level_candidate
 u32 property_count
-property_descriptor property[property_count]  # 16 bytes each
-u32 prefix_a                                   # 1
-u32 prefix_b                                   # 1
-object_directory_entry object[object_count]    # 32 bytes each
+property_descriptor property[property_count]   # 16 bytes each
+u32 has_identity                               # 0 or 1
+u32 has_streams                                # 0 or 1
+object_directory_entry object[object_count]
+zero padding                                   # first object starts at a
+                                               # multiple of 16 bytes
 serialized object blobs
 ```
 
-The strict framing invariant is:
+`data_offset` counts from the word after it, so the first blob is at
+`data_offset + 4` from the start of the section. A directory entry holds the size
+of the blob and the object ID, then four identity words if `has_identity` is set,
+then a CoreStream offset and size if `has_streams` is set.
+`WeaponModelSetResource` and `WeaponPickupResource` have two more words, the range
+in the stream that the weapon and all its parts own together.
 
-```text
-data_offset = 0x1C + 0x10 * property_count + 0x20 * object_count
-```
-
-Each directory entry declares the serialized blob size, a Core-local object
-ID/reference token, four stable identity words, and an absolute CoreStream
-offset and size. The declared stream range is the object's ownership bound;
-DMA-looking signatures outside it must not be consumed. Object IDs are scoped
+The CoreStream offset is absolute, and the declared range is the object's
+ownership bound; DMA-looking signatures outside it must not be consumed. Object IDs are scoped
 to a Core and are not safe global primary keys.
 
+#### Fields by name
+
+The property descriptors say how the objects of a section are laid out:
+
+```text
+u32 name        string index
+u32 kind        four letters, stored back to front: BOOL, FLOA, INT, STR, ...
+u32 layout      top 4 bits: alignment, other 28 bits: size in bytes;
+                0xFFFFFFFF for strings
+u32 unknown
+```
+
+An object starts with one `u32` element count for each array field, whose kind
+has the top bit of its first letter set. All fields follow in the order of the
+descriptors, each at the next multiple of its alignment, with the elements of an
+array in the array's place. A string is a string index, and a reference to
+another object is its ID. A list of strings has the array bit but no layout, and
+is stored as one string.
+
+The size of a nested record is not stored. Fields after one cannot be found this
+way, which affects 29 types, among them `Material`, `LightZone`, and `Grass`.
+`NativeCoreFields` reads fields by name and raises an error for those instead of
+guessing.
+
+#### Files without a CoreStream
+
+The 139 variant-1 Cores have the same sections. Their objects hold the pixels,
+vertices, and tracks themselves, right after the list of chunk sizes, even where
+`General.No streaming` is 0. The frontend Core `menuscript.frontend.core` holds 5
+static meshes, 4 characters, 2 pistols, and 17 clips. Besides the 19 loading
+screens, these files have 200 textures: 103 in the frontend Core, 76 in
+`menuscript.online.core`, and 21 in three others. The 137 with a name of their
+own (`General.Name is identifier`) are pictures of the menu.
+
+#### Objects in the paired files
+
 The retail string tables contain regular-mesh class names in 102 Cores: 101
-paired variant-5 model-bearing Cores and one variant-1 frontend Core containing
-the names as symbols only. Strictly parsed objects in the paired set total:
+paired variant-5 model-bearing Cores and the frontend Core. Strictly parsed
+objects in the paired set total:
 
 | Object type | Objects | Mesh records | Packets | Stored triangles |
 |---|---:|---:|---:|---:|
@@ -407,8 +439,11 @@ requiring that original-corpus layout incorrectly rejects the other 98,746.
 The dominant shape, present in 67,038 packets, is
 `V3-16,V4-5,V4-8,V4-16`. Zero coordinate commands are legal for generated
 coordinate material paths. The optional terminal byte-packed stream follows
-the coordinate arrays, but its renderer semantics remain unknown and its raw
-component width and bytes must be preserved.
+the coordinate arrays. Its one to three bytes per vertex are blend weights, where
+128 means 1.0. A Material layer uses one of them as its alpha, for example to
+paint grass over dirt. In all 20,682 mesh parts of the levels, a part has exactly
+as many as its Material needs, and none is above 128. In Blender they are the
+color attribute `Native Blend Weights`.
 
 In the original 17-packet corpus, zero-valued VIF NOP padding after the aligned
 UV payload is absent in eight packets, eight bytes in seven, and twelve bytes
@@ -428,26 +463,31 @@ z = raw_z * sz + tz
 ```
 
 Stored matrix values remain authoritative; exact runtime rounding still needs
-comparison. Packed normals strongly support three 5-bit channels biased by 15,
-with the high bit used as ADC, followed by normalization. Exact VU normal
-handling remains unresolved.
+comparison. Packed normals have three 5-bit channels with the high bit used as
+ADC. The exporter centered them on 15: on 1.28 million triangles that lie flat
+along an axis, the normal is within 0.08 degrees (median) of the triangle's own
+that way. The game reads them as `(n - 15.5) / 15.5` (`0x00407E90`) and does not
+normalize them, which turns them by up to 3 degrees. Mesh normals in Blender use
+15. The light of an object is computed with the game's reading.
 
 ADC topology is verified for this subset. The first two vertices of every
 packet have ADC set. A later set ADC bit suppresses the current triangle
 without removing that vertex from strip parity, and each record's stored
 triangle count equals its number of ADC-clear vertices. No separate index
-array exists in the validated subset. Alternating strip parity is known, but
-the native front-face convention is not, so Blender-ready winding is not yet
-claimed. The experimental level importer compares each triangle normal with
-its averaged decoded vertex normal and flips disagreeing triangles for
-diagnostic display while preserving the correction count as metadata.
+array exists in the validated subset. Triangles run counter-clockwise when seen
+from the side their normals point to, but only where the game culls (see
+[Combined layers](#combined-layers)): there, 1,025,163 triangles agree with
+their normals and 4,874 do not. Over all static triangles, 56% do. The importer
+therefore compares each triangle normal with its averaged decoded vertex normal
+and flips disagreeing triangles, and preserves the correction count as metadata.
 
 Coordinate lanes are signed 4.12 fixed point divided by 4096. V2-16 carries
 UV0; in the validated V4-16 variant, XY is UV0 and ZW is an independent UV1.
 The serialized selector is routed unchanged into the renderer: 0/1 select
 UV0/UV1, 2/3 select UV2/UV3, 4-7 use the direct UV implementation, 8 selects
 generated environment coordinates, 9/10 select generated reflection
-coordinates, and 11 carries a serialized 4x4 matrix. Large UV0 ranges paired
+coordinates, and 11 carries a serialized 4x4 matrix. 12 gives a coordinate that
+is 1 where the surface faces the camera and 0 at its edges. Large UV0 ranges paired
 with captured repeat/repeat state prove intentional tiling.
 
 Direct STQ retains source V. Core decoders preserve those source-space values,
@@ -456,32 +496,10 @@ points down, while Blender mesh UV V points up. Images are packed as PNG
 files with the source rows in top-first order, which Blender loads into its
 bottom-up pixel storage. Mesh creation converts each direct coordinate with
 `(u, 1-v)`. No modulo
-normalization or extra half-texel bias is applied. A bounded axis-aligned
-subset of the optional six-float transform uses the serialized row-vector
-layout `(m00, m01, m10, m11, tx, ty)`. With cross terms effectively zero,
-Blender applies source-space `u' = m00*u + tx` and `v' = m11*v + ty`, converted
-to host V-up coordinates before wrap policy. Rotated or sheared six-float
-transforms remain preserved and unconnected.
-
-V4-8 is unsigned vertex diffuse RGBA rather than unconditional final prelight.
-The `LIGHT_CUBIC_DIFFUSE` VU path builds a light term from the squared normal
-components and six signed-axis coefficients, then computes:
-
-```text
-RGBout = trunc(cubic_light(normal) * vertex_rgb)
-```
-
-Source alpha remains continuation-dependent. The captured candidate family
-has source alpha 127 but emits constant alpha 64 without reading that lane.
-Preserve all four bytes even when a particular material continuation ignores
-alpha. RenderZone fog is not established as the RGB source; the scene path
-that chooses LightZones and populates the six cubic-light coefficients remains
-open.
-
-The standalone scanner preserves and reports the bounded packet bytes. The
-experimental level importer creates Blender meshes from the same decoder and
-retains packet hashes, source IDs, packet shapes, ADC, material IDs, UV layers,
-and optional V4-8 vertex data as mesh data or custom properties.
+normalization or extra half-texel bias is applied. The optional six-float
+transform `t` is applied in source space, with V pointing down, as
+`u' = t0*u + t2*v + t4` and `v' = t1*u + t3*v + t5`, and then converted to host
+V-up coordinates before wrap policy.
 
 #### Embedded static resources
 
@@ -706,11 +724,11 @@ material continuations, while RGB/alpha behavior remains material-dependent.
 The Blender add-on discovers uniquely selectable static and skinned graph
 roots during the cached asset scan. In **KZ Tools > Import Model**, a skinned
 root imports its selected LOD0 leaves, source-order Skeleton, rigid vertex
-groups, native Materials, and packed images. Cache schema 3 records each
+groups, native Materials, and packed images. Cache schema 4 records each
 bank's lightweight clip identity and duration, allowing a multi-select clip
 list without decoding payloads during UI changes. Model-Core clips and, when a
 shared bank is chosen, that bank's clips are selected by default, with
-**All** and **None** controls. **Search Banks...** filters all 352 cached
+**All** and **None** controls. **Search Banks...** filters all 353 cached
 banks by exact `.core` filename or friendly label. A likely third-person
 character with no model-Core clips shows a bounded hint to try
 `allweapons.default.core`; vehicle and turret paths are excluded from that
@@ -754,25 +772,32 @@ The bone name must match exactly one bone in the Skeleton.
 
 #### Weapon names
 
-Weapon labels come from `WeaponModelSetResource` sections. Each has the usual
-five-word section header and property descriptors, an object count of one, the
-`{1, 1}` prefix, and one 48-byte directory entry. The object therefore satisfies:
+Weapon labels come from the fields `General.Name`, `General.Model`, and
+`General.First person` of `WeaponModelSetResource` objects. Objects without these
+fields, or with a null model, are skipped because the names are labels only. The
+static mesh linked to a named weapon gets the same label with **Mesh** added.
 
-```text
-data_offset  = 0x1C + 0x10 * property_count + 0x30
-object_start = section_offset + data_offset + 0x20
-```
+#### Characters and heads
 
-| Object offset | Type | Meaning |
-|---:|---|---|
-| `0x10` | `u32` | Core string index of the weapon name |
-| `0x14` | `u32` | `General.Model` token |
-| `0x30` | `u8` | `General.First person` flag (`0` or `1`) |
+`HumanoidActorResource` objects have the name of a character in `General.Name`
+and its body in `General.BaseModel`. For 13 characters, `General.Head Normal` is
+a second model with the head, and `General.Head Facial Animation` a third with a
+head for expressions. Without the second, these characters have no head.
 
-A record is used only if its property descriptors place `General.Model` and
-`General.First person` at these offsets. Other records, and records with a null
-model, are skipped because the names are labels only. The static mesh linked to
-a named weapon gets the same label with **Mesh** added.
+Both fields come after two lists of nested records and cannot be found by name.
+Each record of the first list, `General.Model Sets`, takes 16 bytes. If the second
+list, `General.HitModel`, is empty, the next three words are the expressions, the
+usual head, and the head for expressions.
+
+A head has a Skeleton of its own with the same 94 bones in the same order. The
+bones that the heads use rest within 0.07 mm of the body's, so the importer joins
+the head to the body and uses the body's Skeleton and clips for both.
+`MenuCharacterSelectResource` names the four characters of the main menu.
+
+A head for expressions contains a `SkinnedBlendShapeResource`, with a Skeleton at
+`+0x24` and a plain `RegularSkinnedMeshResource` as its fallback at `+0x28`. There
+are 20 on the disc. The importer reads the plain mesh and not the shapes. These
+heads are separate entries in the model list.
 
 Standalone static roots use the same Multi expansion, LOD0 selection, packet
 decoder, material construction, and packed-image path without creating an
@@ -804,9 +829,7 @@ explicitly:
 The report rejects unweighted vertices, multiple assignments, non-unit
 weights, out-of-range selectors, triangle-count mismatches, unpacked selected
 images, or a controlled bone rotation that fails to move its assigned
-vertices independently. Material previews remain bounded diagnostics.
-Blend shapes and placement of level
-`SimpleAnimatingSkinnedMeshInstance` records are not yet connected.
+vertices independently.
 
 To bind a clip from the same Core or a shared animation bank to the selected
 model Skeleton, add an animation path and an unambiguous clip selector:
@@ -905,16 +928,20 @@ coded title are retained in `killzone_action_name_requested`,
 ### Native Texture import
 
 Nineteen variant-1 `Texture` resources use one identical, self-contained
-layout: a 512x512 PSMT8 indexed image, eight 32 KiB image chunks, a CSM1
-RGBA palette plus preserved auxiliary bytes, and a preserved 120-byte footer.
+layout: a 512x512 PSMT8 indexed image, eight 32 KiB image chunks, a palette
+chunk of `0x500` bytes, and a preserved 120-byte footer. Like every other palette
+of 256 colors on the disc, the CSM1 RGBA palette follows a 16-byte header of
+zeros. Version 0.16.0 read the header as colors, which scrambled the pictures.
 Standard PS2 PSMT8 unswizzling and CSM1 palette remapping were validated across
 all 19 authorized-disc samples.
 
 The standalone decoder produces a persistent Blender Image with its archive
 path, source Core SHA-256, decoded RGBA SHA-256, and encoding recorded as
-custom properties. The retail standalone set consists of menu/loading images,
-which the **Import Texture** panel lists. Map and model imports create their
-referenced images automatically. The original Core bytes and
+custom properties. These are the loading screens. The **Import Texture** panel
+lists them together with 137 pictures of the main menu, which are found by their
+token in Cores that hold several (see
+[Files without a CoreStream](#files-without-a-corestream)). Map and model imports
+create their referenced images automatically. The original Core bytes and
 unknown regions remain authoritative. Edited-image native export is
 deliberately unavailable until an encoder and game-side round-trip are
 proven.
@@ -945,10 +972,23 @@ not the table base.
 | `INDEX_8` | 7,383 | 7,275 | exact PSMT8/CSM1 image |
 | `ALPHA_4` | 496 | 496 | exact white-RGB normal/complement alpha ramps |
 | `ALPHA_8` | 2,579 | 2,579 | exact white-RGB normal/complement alpha ramps |
-| `GLOW_8` | 32 | 32 | exact index plane; dynamic artistic palette unresolved |
+| `GLOW_8` | 32 | 32 | exact PSMT8 image with the palette below |
 | `RGBA_8888` | 186 | 176 | packed RGBA base image |
 | `RGB_888` | 36 | 36 | packed RGB base image with host-only opaque alpha |
 | `INVALID_PIXELFORMAT` | 4 | 4 | explicit missing-texture node |
+
+The first bytes of a Texture are the switches `General.No streaming` at `+0x00`
+and `General.Linear storage` at `+0x01`, and `General.Parent` at `+0x04`. All three
+are 0 on every embedded texture.
+
+`GLOW_8` textures share one palette, which the game makes from
+`effects/glow/glow-palette.act` on the disc (`0x0015E800`, `0x0015E738`). That file
+is an Adobe color table with 256 colors of three bytes. Palette entries 0 to 127
+are empty. Entry `128 + i` has color `127 - i` of the file and alpha `128 + i`.
+
+Images are marked as `CHANNEL_PACKED` in Blender. Most opaque textures hold 0 as
+alpha, or a mask for another layer, and Blender would otherwise multiply their
+colors by it.
 
 Imports decode pixels only for textures that the selected Materials use. The
 complement bank is decoded only for layers whose palette policy can select it.
@@ -962,51 +1002,95 @@ span records as two identical halves. The 18,376 first-half runtime records
 reconstruct every valid raw mip prefix byte-for-byte, including 2,209
 multi-span textures and 3,084 serialized records with nonzero offsets.
 
-Default-LOD geometry selects 11,870 Materials containing 30,994 variable-sized
-layers: 30,814 Texture providers, 134 AnimatedTexture providers, and 46 null
-providers. The parser consumes all 1,559 flag-`0x20` transforms without
+At the first level of detail, the 47 levels use 12,342 Materials with 31,749
+variable-sized layers: 31,568 Texture providers, 134 AnimatedTexture providers,
+and 47 null providers. The parser consumes all 1,676 flag-`0x20` transforms without
 creating any opaque/procedural providers. All 85 AnimatedTextures and their
 1,302 ordered frames and positive durations are validated.
 
-Blender receives native per-face material assignments and one node per
-serialized layer. Normal and complementary decoded images are attached where
-available. Proven selectors 0-7 are linked to host-corrected direct native UV
-maps when no unresolved optional transform applies. Axis-aligned six-float
-scale/offset transforms use a bounded Mapping node; generated
-environment/reflection routes, selector-11 matrices, and transforms with
-rotation or shear remain explicitly unconnected. Regular imports connect
-bounded single-layer, direct-UV indexed
-`ALPHAADD` cases when every user mesh carries Native V4-8 color. `INDEX_4`
-retains its target-validated gate; `INDEX_8` additionally requires the exact
-matching serialized render state described above. Texture and vertex RGBA
-are modulated at the PS2 `128 == 1.0` scale and operation 5 is represented as
-source-over transparency. RGB products are evaluated in display-gamma space, as
-described in
-[Material and shader research](./material_shader_research.md#45-orientation-texel-centers-and-color-space).
+After the last frame of an AnimatedTexture follows its speed, 1.0 on all of them.
+The game adds the frame time times this speed to a clock that starts with the
+level, and shows the frame that the clock modulo the total duration falls into
+(`0x0032EEB8`, `0x0032EF50`). Durations are therefore in seconds.
 
-A second narrow policy admits the two-layer HQ Grounds family:
-indexed `ALPHAADD` on repeated UV0 followed by `ALPHA_8`
-`LAYERBUMPDOT3` on clamped UV1. The latter is not a normal map. Its alpha
-uses the packets' uniform Native V4-8 alpha 127. The color-stream VU
-continuation truncates `127 / 2` to fragment alpha 63; the constant-alpha-64
-no-color fragment is not this packet shape. GS HIGHLIGHT saturation and blend
-policy `0x89` then give:
+The word after a Material's last layer is `General.MaterialType`, which says what
+the surface is made of. `custom.materialeffects.core` has the names of 25 of these
+numbers, such as 1 Concrete, 6 MetalHard, and 56 Glass. The importer keeps the
+number and the name, and adds the name to the Material's.
+
+#### Combined layers
+
+The game draws every layer over the result of the one before. The rules come from
+the executable: `0x00152800` turns an operation into a blend equation, and
+`0x00153D28` picks the vertex programs for light and alpha.
+`core/native_layer_stack.py` turns the layers into steps by these rules, and
+`native_layer_nodes.py` builds the steps as shader nodes. All colors are
+display-encoded, and an alpha of 1.0 is the console's byte 128. `C` is the color
+so far, and `S` is the layer's texture times its light.
+
+| Operations | Equation |
+|---|---|
+| `WRITE`, `ALPHAADD`, `LIGHTMAPCOLOR2X` | `C + (S - C) * alpha` |
+| `ALPHAMUL`, `MASKEDWRITE`, `LIGHTMAPINTENSITY` | `C + S * alpha` |
+| `ALPHAMUL2X`, `MASKEDADD`, `LIGHTMAPINTENSITY2X` | `C - S * alpha` |
+| `MUL2X`, `ALPHABLEND`, `WRITEMASK`, `GLOW`, `LAYERBUMPEMBOSS`, `LAYERBUMPDOT3` | `C * alpha` |
+| `ALPHASUB`, `MASKEDSUB`, `LAYERBUMPEMBOSSINV` | `C * (1 - alpha)` |
+| `LIGHTMAPCOLOR`, `PROJECTIVESHADOW` | `C`; only stores its alpha for a later layer |
+
+`LIGHTMAPCOLOR2X`, `LIGHTMAPINTENSITY`, and `LIGHTMAPINTENSITY2X` use the alpha that
+an earlier layer stored. `LAYERBUMPDOT3` multiplies by the texture's alpha divided
+by 128 and nothing else, so it usually darkens. Version 0.16.0 added 63 to it.
+
+These settings of a layer were misunderstood before, or not known:
+
+| Offset | Name | Meaning |
+|---:|---|---|
+| `0x0D` | `culling_mode` | 0 draws both sides, 1 leaves out one side, 2 the other. It was called `lighting_mode`. |
+| `0x18` | `color_source_mode` | Where the light comes from: 0 constant 128, 1 vertex color, 2 the light of the object, 3 vertex color plus omni lights, 4 the light of the object times vertex color, 5 one color for the whole object. It was called `tfx_policy`. |
+| `0x19` | `alpha_source_mode` | 0 constant 1.0, 1 vertex alpha, 2 one where the surface faces the camera and zero at its edges, 3 the reverse, 4 to 7 blend weights |
+| `0x1B` | `fade_mode` | 1 fades in between the first and the last distance, 2 fades out between them, 3 fades in between the first two and out between the last two |
+| `0x3E` | | 1: the layer ignores fog |
+| `0x3F` | | 1: light reaches both sides of the surface |
+
+- **Culling.** The game draws both sides of a surface as soon as one layer covers
+  everything behind it: `WRITE` with alpha 255, no fade, and alpha test `ALWAYS`.
+  The exception is a Material with layers for both sides (`0x00337F30`). The
+  importer turns on **Backface Culling** by the same rule.
+- **Alpha tests** compare a byte of which 128 is 1.0 with half of the reference. A
+  decoded texture has 255 for 1.0, so the reference itself is the limit there.
+- **24-bit textures** have no alpha, and the console reads 0.
+- **Left out** are generated coordinates, which means reflections, and layers
+  without an image or without the blend weight that they ask for. The Material
+  lists them in `killzone_preview_skipped_layers_json`. A surface with no other
+  layer is clear, such as the shine over an eye, unless the missing layer would
+  cover it. The latter happens on no Material of the levels, and on one of the 258
+  models: a part of the missile launcher in the first-person view.
+- **Distance fades** are shown complete.
+
+With **Compose Material Layers** off, the older policies show a single layer. They
+are listed in
+[Architecture](./architecture.md#112-single-layer-policies).
+
+Between surfaces, Blender blends in linear light. This matters most for light that
+is added, as in a sky with up to 14 layers: there the glow would be much too weak.
+For a layer that lets a share `t` of the background through and adds the light `P`,
+both display-encoded, the importer therefore uses
 
 ```text
-sourceAlphaByte = min(detailAlphaByte + 63, 255)
-previewRGB = layer0RGB * sourceAlphaByte / 128
+added light = P^g
+filter      = ((t * C0 + P)^g - P^g) / C0^g        g = 2.2, C0 = 0.5
 ```
 
-Map and model imports also connect a bounded layer-0 `WRITE` preview,
-the narrowly admitted HQ Grounds two-layer multiplier, the
-same-texture `MASKEDWRITE + ALPHAADD` foliage cutout, and structurally
-selected decoded-color diagnostics. Two opt-in artist modes add a
-`LAYERBUMPDOT3` shading layer to `WRITE` bases and a decoded-color fallback for
-Materials that no other policy admits. Other layers
-remain unconnected when full VU source color, lighting, layer composition, or
-runtime mutation is not reconstructed. In a map, an unresolved Material shows the
-Blender object color: orange for direct-world objects and blue for authored instances.
-That blue is a diagnostic color, not a hidden source texture.
+which is exact over black and over a background of `C0`. The filter can exceed 1.
+In the skies of eight levels, compared with the console's order and equation, the
+mean error falls from 0.033 to 0.015, and the largest from 0.116 to 0.045, with
+white as 1. Layers that paint over the background are left as Blender blends them:
+the same fit makes them worse.
+
+Pictures of ten levels, taken from the same viewpoints as those of the KillzoneBevy
+renderer, differ in reflections, in the bloom that the game adds to the finished
+picture, in scenery beyond the far plane, which the game does not draw, and
+slightly in skies of many layers.
 
 ### Runtime decal evidence
 
@@ -1067,11 +1151,15 @@ and skinned instances, LODs, collision, paths, AI areas, lights, sounds,
 effects, entities, and other gameplay objects. A native level is therefore a
 compound Core object graph, not a geometry-only file.
 
-`StaticMeshInstance` is not the owner or enumerator of all visible geometry.
-`CollisionMeshInstance.General.MeshResource` supplies another authored visual
-occurrence path, and resources targeted by neither class can be direct world
-geometry. Build a directed graph of regular, Multi, and LOD static resources
-using wrapper-child references. Across the 47 level Cores:
+#### Placement
+
+No level has geometry that is placed without an object. Every model that is
+visible in the game belongs to an object with a matrix. Version 0.16.0 and older
+knew only two types of these, and showed the models of all others at the origin
+as "direct world" geometry.
+
+Build a directed graph of regular, Multi, and LOD static resources using
+wrapper-child references. Across the 47 level Cores:
 
 | Measure | Count |
 |---|---:|
@@ -1079,43 +1167,134 @@ using wrapper-child references. Across the 47 level Cores:
 | Multi-static wrappers | 137 |
 | LOD-static wrappers | 2,793 |
 | Resource roots | 5,896 |
-| Roots referenced by static instances | 3,158 |
-| Roots referenced by collision-mesh instances | 1,985 |
-| Direct world roots with no visual-instance reference | 753 |
+| Roots used by `StaticMeshInstance` | 3,158 |
+| Roots used by `CollisionMeshInstance` | 1,985 |
+| Roots used only by other placed objects, as they are at the start | 595 |
+| Roots used only for another state of these | 137 |
+| Roots used only by `Grass` | 10 |
+| Roots that nothing uses | 11 |
 
-Import every non-null static-instance reference and every
-`CollisionMeshInstance` visual-mesh reference by recursively expanding all
-Multi children, selecting LOD child zero, and applying the authored matrix.
-Then import each graph root targeted by neither class using the same expansion
-at identity. Direct regular leaves already contain level/world coordinates.
-Do not independently import every regular leaf: that duplicates wrapper
-children and alternate LODs. Two static targets and three collision-mesh
-targets are legal wrapper children rather than roots and must still be
-processed. No visual resource is targeted by both occurrence classes in the
-retail corpus.
+Import every reference by recursively expanding all Multi children, selecting LOD
+child zero, and applying the object's matrix. Do not import the regular leaves on
+their own: that duplicates wrapper children and other levels of detail. Two static
+targets and three collision-mesh targets are legal wrapper children rather than
+roots and must still be processed. No resource is the target of both
+`StaticMeshInstance` and `CollisionMeshInstance`.
 
-Default LOD0 expansion produces:
-
-| Render path | Leaf occurrences | Packet occurrences | Triangle occurrences |
+| Objects | Leaf occurrences | Packet occurrences | Triangle occurrences |
 |---|---:|---:|---:|
-| Direct world roots | 813 | 9,975 | 291,081 |
-| Static instances | 22,109 | 91,913 | 2,326,919 |
-| Collision-mesh instances | 15,928 | 236,641 | 7,259,592 |
+| `StaticMeshInstance` | 22,109 | 91,913 | 2,326,919 |
+| `CollisionMeshInstance` | 15,928 | 236,641 | 7,259,592 |
+| Other placed objects with a static model | 2,319 | 19,063 | 566,484 |
 
-These are draw occurrences rather than physical storage totals because
-instances repeat resources and unselected LOD children remain stored.
-Street2 specifically contains 3,561 direct-world, 60,477 static-instance, and
-116,298 collision-mesh-instance triangle occurrences. An importer starting
-only from `StaticMeshInstance` can therefore appear to import decals and props
-while still omitting most collision-backed visual geometry.
+These are draw occurrences rather than physical storage totals because instances
+repeat resources and unselected LOD children remain stored. Most of the visible
+geometry is in the collision-mesh instances.
 
-SDDocking resources `0x061005A8` and `0x0615026C` were previously classified
-as direct world roots because they are unreachable from any
-`StaticMeshInstance`. Follow-up analysis found that both are instead
-referenced by `CollisionMeshInstance`. Their appearance in the GS trace
-validates collision-backed visual submission, not direct-root rendering.
+The other placed objects are:
 
-To import the implemented static render graph in Blender:
+| Type | Objects | Model |
+|---|---:|---|
+| `PickupAmmo`, `PickupHealth`, `PickupHandGrenades`, `WeaponPickupInstance` | 1,089 | `Data.Mesh Resource`, or `Settings.Mesh Resource` of the resource |
+| `DestructibleObjectInstance`, `DestructibleObjectiveInstance` | 998 | `General.Normal Mesh Resource` of the resource |
+| `SimpleAnimatingSkinnedMeshInstance` | 656 | `General.Resource` |
+| `ToggleObject` | 343 | `General.Resource` |
+| `PhysicsObjectInstance` | 86 | `General.Mesh Resource` of the resource |
+| `LaserSensorInstance`, `ProximitySensorInstance` | 80 | `Resources.Model` of the resource |
+| `DominationSwitchInstance` | 30 | `Resources.Neutral Mesh` of the resource |
+| `FlagInstance` | 25 | `Neutral Resources.Mesh` of the resource |
+
+"The resource" is the object that `General.Resource` names. Objects without a model
+are not counted.
+
+- The matrix is `General.Orientation`. If `General.Parent` is set, it is relative to
+  that object.
+- A `DominationSwitchInstance` has no matrix. It stands at the middle of the object
+  that `General.TriggerArea` names.
+- Destructible objects, flags, and control points name more models, for their
+  other states: 572 destroyed ones, 50 flags, and 60 control points. The importer
+  puts them at the same place, in a collection that is turned off.
+- The 11 models that nothing uses are in `5.fields2` and in five multiplayer
+  levels. The importer keeps them at the origin, also turned off.
+
+#### Animated objects
+
+`SimpleAnimatingSkinnedMeshInstance` and `ToggleObject` name the clip with which the
+game starts them, in `Animation.Default Animation`. A clip that plays once leaves the
+object in its last pose, and a clip that repeats starts with its first. The importer
+applies that pose to the mesh. 302 of the 999 objects look different from the resting
+pose: open doors, or soldiers who lie on the ground. The level collection gets no
+armature for them. The clip is stored as `killzone_pose_animation_token`.
+
+#### Grass
+
+A `Grass` object places one model many times. 11 of the 14 objects have clumps, 60,422
+in total. The importer reads this layout:
+
+```text
+u32 node_count
+u32 clump_count
+...                     fields by name: General.Name, the sorting fields
+Generated.Nodes         node_count * 8 bytes, aligned to 8: a tree of boxes
+clumps                  clump_count * 16 bytes
+  i16[3] position       steps of 0.02
+  u8     scale          / 64; counts twice along the clump's Y axis
+  u8     angle          2 pi / 255, around the up axis
+  i8[3]  up             / 127
+  u8     unused
+  u8[3]  color          / 255; the clump's only light
+  u8     unused
+rest                    offsets from the end of the clumps
+  +48 u32 model token
+  +64 f32 maximum view distance
+  +68 f32 maximum distance at which the wind moves clumps
+  +88 f32 maximum wind angle in degrees
+```
+
+The first of an object's last 16 bytes says whether the game draws it. This is off for
+one object with 9,077 clumps, `0x01F082A4` in `7.1`, which the importer puts with the
+other states.
+
+#### Lights, light areas, and fog areas
+
+The 47 levels have 258 `DirectionalLight` and 155 `OmniLight` objects, 205 `LightZone`
+and 93 `RenderZone` areas.
+
+**Light.** An object has one light for its whole mesh, from the area around the middle
+of the mesh. The area with the highest priority counts. Nearer to its edge than its
+fade distance, it is mixed with the next one, or with all lights of the level if there
+is none. Each light of the area adds this to the six directions `d` along the axes:
+
+```text
+side(d) += (ambient + diffuse * max(0, dot(light direction, -d))) * intensity
+```
+
+A directional light shines along its own +Y. An omni light adds only its ambient
+color. A surface mixes the three sides that it faces by the squares of its normal's
+components. 1.0 leaves a texture as it is. The importer stores the six colors on the
+object, and the materials look them up. Compared with the formula, a picture is off by
+at most 0.0004.
+
+**Fog.** A `RenderZone` is an outline in its own X and Y, from 0 to its height along its
+own Z. The area around the camera counts, by the same rules for priority and edges.
+Fog grows evenly from the start to the end distance, where it hides everything. The
+color applies to everything except layers with the byte at `0x3E` set. The far plane
+of the area is where the game stops drawing.
+
+Areas with the same priority are ranked by the order in which the game's quicksort
+leaves them, which `native_zones.py` repeats.
+
+#### Sky
+
+`SkyScene` lists the placed objects that are the sky, in 43 levels. The game draws them
+before everything else. It moves the ones under `Objects.Nonmoving objects` along with
+the camera, and leaves those under `Objects.Moving objects` in place. The first kind can
+be as small as 8 meters, so the importer makes it larger until it is behind all of the
+scenery. The layers of a sky share one origin. Their order comes from
+`Sorting.Sort Order` of the meshes, 0 to 15, and the importer creates the objects in
+that order.
+
+#### Importing a level
 
 1. In the add-on preferences, choose an authorized ISO or a directory
    containing `FILES.DAT` and `FILES01-04.DAT`.
@@ -1127,68 +1306,40 @@ To import the implemented static render graph in Blender:
 
 **Import Map Textures** is enabled by default. Disabling it bypasses native
 Texture, AnimatedTexture, and Material decoding and imports geometry with the
-diagnostic fallback material.
+diagnostic fallback material. The collections are described in
+[Usage](./usage.md#what-is-in-the-collections).
 
-The importer creates **Direct World (identity)** and **Props** collections.
-**Props** contains **Static Instances**, **Collision Mesh Instances**, and
-**Animated Skinned Instances (metadata only)**. A static or collision-mesh
-occurrence that selects one regular leaf is a transformed mesh object keyed by
-its compact-directory identity. Null static instances and occurrences that
-expand to multiple Multi children use an owner Empty; selected leaves are
-identity-local children so the source placement matrix is applied exactly
-once. Repeated occurrences remain distinct objects while sharing one mesh
-datablock per exact regular-resource directory object.
-The map root collection records the import product/operator, add-on version,
-serialized static- and collision-mesh-instance counts, selected
-leaf-occurrence counts, distinct matrix counts, origin counts, Blender owner
-counts, and unique leaf-mesh count. Collision occurrences also retain the
-collision group, enabled state, collision resource token/type/directory key,
-visual mesh token/key, footer, and source matrix. This metadata does not imply
-that collision geometry has been decoded. Standalone static-model roots are
-explicitly marked as definition previews with
+An occurrence that selects one regular leaf is a transformed mesh object keyed by
+its compact-directory identity. Null static instances and occurrences that expand
+to multiple Multi children use an owner Empty; selected leaves are identity-local
+children so the source placement matrix is applied exactly once. Repeated
+occurrences remain distinct objects while sharing one mesh datablock per exact
+regular-resource directory object.
+
+The map root collection records the import product/operator, add-on version, counts
+of all objects and occurrences, and the number of unique leaf meshes. Collision
+occurrences also retain the collision group, enabled state, collision resource
+token/type/directory key, visual mesh token/key, footer, and source matrix. This
+metadata does not imply that collision geometry has been decoded. Standalone
+static-model roots are explicitly marked as definition previews with
 `killzone_level_placement_context_loaded = false`.
 
-`SimpleAnimatingSkinnedMeshInstance` records are preserved as owner Empties
-because the level-instance graph is not yet connected to the standalone
-skinned-model importer. Their resource, default-animation, blend-shape, and
-optional proximity-parent references are retained without creating a Blender
-parent relationship; runtime parent composition order is not yet proven.
-Static and animated owners retain the Core-local name index and flag,
-object/reference tokens, opaque footer, exact directory identity, and all 16
-source matrix values plus their original `f32` bit pattern. Explicit
-identity-matrix instances remain distinguishable from implicit direct-world
-occurrences.
+Objects retain the Core-local name index and flag, object/reference tokens, opaque
+footer, exact directory identity, and all 16 source matrix values plus their
+original `f32` bit pattern.
 
 Each static mesh can contain `Native UV0`, `Native UV1`, `Native V4-8`,
 `killzone_adc`, and `killzone_material_id` data when present in the source.
 The `Native UV*` Blender layers contain `(u, 1-v)` host coordinates while the
 core parser retains the original source values. Native Materials are assigned
 per face, and exactly decoded selected textures become persistent packed
-Blender Images referenced by inspection nodes with proven direct UV links.
-Packing is required so decoded pixel buffers survive saving and reopening a
-`.blend`.
-When **Import Map Textures** is enabled, the regular importer connects bounded
-single-layer direct-UV `WRITE` previews, exact indexed `ALPHAADD` cases with
-matching state and Native V4-8 data, the narrowly admitted HQ Grounds
-two-layer `ALPHAADD` + `LAYERBUMPDOT3` family, the diagnostic same-texture
-`MASKEDWRITE` + `ALPHAADD` foliage cutout, and clearly labeled decoded-color
-diagnostics for structurally selected layers. Complex final shaders outside
-those policies remain diagnostic and unconnected rather than inventing
-native multi-pass composition.
-Connected previews use an unlit Emission surface, apply the native
-`alpha_reference >> 1` comparison for all eight alpha-test functions, and
-preprocess mixed repeat/clamp axes independently. Materials identify their
-profile as `bounded-native-preview`, `artist-approximation`, `artist-fallback`,
-or `unresolved` and retain a JSON list of unimplemented native state. The same material path
-is used by static and standalone skinned meshes.
-For diagnostic `ALPHAADD` layers that fall outside exact GS-state admission
-but have serialized Native V4-8 data, the visible preview applies the measured
-`texture * V4-8 * (255 / 128)` color and alpha modulation while continuing to
-label native depth, blend, and lighting behavior unresolved. This prevents a
-uniform-white provider texture from hiding an authored V4-8 tint.
-Source archive paths, Core/CoreStream hashes, packet counts, triangle counts,
-graph totals, texture formats, and decoding status are stored as custom
-properties.
+Blender Images. Packing is required so decoded pixel buffers survive saving and
+reopening a `.blend`.
+
+Materials combine their layers as described in
+[Combined layers](#combined-layers). Source archive paths, Core/CoreStream hashes,
+packet counts, triangle counts, graph totals, texture formats, and decoding status
+are stored as custom properties.
 
 For a reproducible headless preview plus a per-texture investigation log, run
 [tools/kz_level_preview.py](../tools/kz_level_preview.py) from the workspace
@@ -1211,110 +1362,35 @@ root:
 See [Companion tools](./companion-tools.md#kz_level_previewpy) for all options
 and texture-log statuses.
 
-`resolved-packed-image` means the serialized provider resolved, decoded, and
-survived as a packed Blender Image. It does not claim that the complete native
-material renders exactly. `diagnostic-write-preview` identifies purpose-built
-layer-0 `WRITE` previews, `bounded-alphaadd-preview` identifies single-layer
-V4-8 `ALPHAADD` previews, `diagnostic-color-preview` identifies a structurally
-selected decoded color layer, and
-`resolved-bounded-alphaadd-layerbumpdot3-composition` identifies both layers
-of the admitted HQ Grounds composition. That status retains explicit reasons
-for pre-layer-0 framebuffer history and GS byte quantization/final saturation.
-`diagnostic-maskedwrite-alphaadd-cutout-preview` identifies both preserved
-layers of the foliage approximation while recording that only decoded
-layer-0 color and strict decoded alpha `> 204` are connected.
-Meanwhile,
-`inspection-only-final-shader-unconnected` identifies layers preserved for
-inspection without reconstructed composition. The log separately groups
-generated-coordinate routes, unresolved rotated/sheared six-float transforms,
-runtime palette selection, animated first-frame previews, RGB888 host-only
-alpha, and missing UV data.
+#### Validation
 
-The prior Mountain Pass validation resolves all 299 selected textures with no
-missing providers: 231 `ALPHA_8`, 47 `INDEX_8`, 18 `INDEX_4`, two
-`RGBA_8888`, and one `RGB_888`. A rerun with the 0.16.0 importer connects 276
-of 277 selected Materials: 257 layer-0 `WRITE` previews and 19 decoded-color
-diagnostics, two of which apply Native V4-8. The remaining Material,
-`0x00FB09EA`, combines `ALPHAADD` with an `ALPHAMUL` layer that uses the
-generated environment route, so no default policy admits it. The `MASKEDWRITE`
-foliage cutout and exact bounded V4-8 `ALPHAADD` previews admit no Material in
-this level.
+All 47 levels import in Blender 5.2 without an error. All 12,342 Materials that they
+use are shown with combined layers, although some of them without a reflection. No mesh
+has an empty material slot, and the number of clumps in Blender is the number in the
+files.
 
-HQ Grounds Materials `0x0054515A` and `0x005450C0` are the admitted
-target pair. The same structural and V4-8-alpha gate also admits Materials
-`0x005452A4`, `0x005453AC`, and `0x0054D4EA`; it does not admit operation 18
-in general. The target pair's layer-0 providers are respectively 256x128 `INDEX_8`
-Texture `0x00545906` and 128x128 `INDEX_4` Texture `0x005459DE`; both use
-repeated UV0 `ALPHAADD`. Layer 1 shares clamped-UV1 256x256 `ALPHA_8`
-Texture `0x005458BE` and uses `LAYERBUMPDOT3` with HIGHLIGHT-preserving TFX
-policy 3. Both records carry Native V4-8 with alpha exactly 127. The preview
-applies the proved alpha-divide-by-two multiplier, applies V4-8 RGB to the
-lighting-mode-1 base preview, and never connects layer 1 to a Blender Normal
-socket. Prior framebuffer history before layer 0, complete native lighting,
-and exact GS byte behavior remain explicit host limitations. Material
-`0x0053C0AC` is a real null Texture-provider `WRITE` material and remains
-unresolved rather than borrowing one of these textures.
+Some Materials served as examples in earlier versions of this document, and are now
+shown like this:
 
-Material `0x00FB0B4A` is the repeated foliage family. Both direct-UV0 layers
-use 256x256 `INDEX_8` Texture `0x00561068`: layer 0 is `LIGHTMAPCOLOR` with
-Z-write and alpha `GREATER 204`, and layer 1 is source-over `ALPHAADD` without
-Z-write. The atlas has 46,349 zero-alpha and 19,187 partial-alpha texels. Its
-two regular-static definitions appear in 411 instance occurrences and 6,576
-triangle occurrences. The diagnostic connects the decoded color and alpha
-once; it does not claim to reproduce the two native passes, their VU features,
-or lighting.
+| Level | Material | Shown |
+|---|---|---|
+| Mountain Pass | `0x00FB0B4A`, the foliage on 411 static instances | `LIGHTMAPCOLOR` with alpha `GREATER 204`, then `ALPHAADD` over it. The first layer only stores alpha. |
+| Mountain Pass | `0x00FB09EA` | `ALPHAADD`, without the `ALPHAMUL` reflection |
+| Mountain Pass | `0x005436FE`, sandbags and rock | Its one `ALPHAADD` layer. The 14 meshes belong to collision-mesh instances. |
+| HQ Grounds | `0x0054515A`, `0x005450C0` | `ALPHAADD`, then baked light with `LAYERBUMPDOT3` |
+| HQ Grounds | `0x0053C0AC`, which has no texture | A plain color with the object's light |
+| Approach | `0x060C4C60`, foliage on 49 instances | `MASKEDWRITE` with alpha `GREATER 204`, then `ALPHAADD` over it |
+| Approach | `0x060C35C8`, water | The first frame of its two animated layers, without the two reflections |
 
-Level 6 Approach vegetation also uses Material `0x0610B418`, a single
-direct-UV0 `INDEX_8` `WRITE` layer covered by the bounded layer-0 preview.
-Its companion Material `0x060C4C60` supplies the two-pass foliage family
-below; both use decoded image formats rather than an unsupported texture
-encoding.
+Mountain Pass uses 301 textures: 232 `ALPHA_8`, 48 `INDEX_8`, 18 `INDEX_4`, two
+`RGBA_8888`, and one `RGB_888`. None is missing.
 
-Material `0x060C4C60` is the second same-texture direct-UV0 foliage family.
-Layer 0 is `MASKEDWRITE` with Z-write and alpha `GREATER 204`; layer 1 is
-`ALPHAADD` without Z-write. It appears on 49 instances. The material path
-uses runtime AREF 102 and AFAIL KEEP, so failed layer-0 coverage writes neither
-framebuffer nor depth. The Blender graph quantizes decoded image alpha to a
-byte and applies strict `> 204`, then uses that binary mask over decoded
-layer-0 color. It preserves both layer records and labels the graph
-`artist-approximation`: the first pass's additive RGB/depth behavior, the
-second pass's low-alpha fringe, framebuffer-alpha preservation, per-pass
-TFX/VU state, and intermediate GS clamp remain uncomposed.
+The model `0x00566D60`, once shown as `Direct 0001` at the origin of Mountain Pass, is
+the rock face `KillzoneEntity_RockFace`, a destructible object.
 
-Level 6 Approach water Material `0x060C35C8` also uses only decoded formats,
-but its four-layer composition remains unresolved:
-
-1. a 32-frame animated `INDEX_4`/`INDEX_8` `ALPHAADD` base;
-2. a 32-frame animated `ALPHA_4` `LIGHTMAPCOLOR` layer;
-3. an `RGB_888` `LIGHTMAPINTENSITY` layer using generated-reflection
-   selector 10; and
-4. an `INDEX_8` `MASKEDWRITE` layer using selector 10.
-
-Accurate playback requires native AnimatedTexture timing/loop behavior,
-generated reflection coordinates, and framebuffer composition. The current
-frame-zero and diagnostic-node representation therefore remains explicit;
-the blue fallback does not indicate a missing image decoder.
-
-Material `0x005436FE` is the direct-world sandbag/rockwork family. Its
-single direct-UV0 `ALPHAADD` layer uses fully opaque 256x256 `INDEX_8` Texture
-`0x005417C8`, lighting mode 1, Z-write, TFX policy 2, and no Native V4-8.
-Fourteen selected direct occurrences contribute 10,725 triangle occurrences.
-The decoded-color diagnostic is therefore intentionally separate from the
-Street2 V4-8 source-over preview.
-
-`Direct 0001 0x00566D60` has four material records and 2,266 triangles. The
-diagnostic selects layer-0 decoded color from Materials `0x00564AF0`,
-`0x0054701E`, `0x00547702`, and `0x00546F22`, using UV0, UV0, UV2, and UV0
-respectively. The first layer carries rotation/shear cross terms, so its graph
-records that the transform was ignored instead of silently presenting the
-mapping as exact.
-
-This is a static render-graph importer, not a complete semantic level importer.
-Native material dependencies are assigned structurally, not rendered with
-their final game equations. Collision-mesh records now place their referenced
-visual resources, but their collision resources are metadata only. Collision
-geometry, skinned actors, paths, AI, entities, effects, lights, gameplay
-objects, higher LOD selection, and native export are not imported.
+Not imported are collision geometry, portals and visibility, paths, AI, effects,
+characters that a script creates, other levels of detail, and the logic of the
+gameplay objects. There is no native export.
 
 ## Bundle layout
 
@@ -1323,25 +1399,25 @@ manifest fields, and `.kzm` binary layout.
 
 ## Next evidence gate
 
-The complete default-LOD static resource graph is now implemented. The next
-native milestones are:
+Everything that a level places is imported at its first level of detail, and Materials
+combine their layers. The next native milestones are:
 
-1. Reconstruct generated environment/reflection coordinates, optional
-   transform multiplication, and full material composition without
-   over-attributing the bounded three-pass runtime capture.
-2. Prove native handedness, unit scale, and front-face convention, and identify
-   the dynamic source that gives GLOW palettes their artistic meaning.
-3. Trace the remaining static VU1 program and caller-provided value for address
-   `0x1EE`, including LightZone selection and cubic-light coefficients.
-4. Place level `SimpleAnimatingSkinnedMeshInstance` graphs, connect their
-   explicit default-animation edges, and validate selected BYOD retail clips
-   against runtime poses. Complex events, crossfades, partial-body masks, and
-   additive/reference-removal ordering remain separate evidence gates.
-5. Capture live decal marks and receiver polygons/tags before connecting the
+1. Reconstruct reflections and other generated coordinates. They depend on the camera,
+   so they need shader nodes instead of a UV layer. They are the largest difference left
+   between a picture of an import and one of the game.
+2. Read the expressions of faces (`SkinnedBlendShapeResource`) as shape keys.
+3. Portals and visibility between zones, which say what the game does not draw from a
+   place. The normal of a portal points into its front zone.
+4. Wind for grass, and AnimatedTextures that play their frames. All values for both are
+   stored.
+5. Validate selected retail clips against runtime poses. Complex events, crossfades,
+   partial-body masks, and additive/reference-removal ordering remain separate
+   evidence gates.
+6. Capture live decal marks and receiver polygons/tags before connecting the
    proven projection, clipping, lifecycle, and ordinary Material submission
    path to Blender geometry.
-6. Decode collision geometry and add other level semantics only after their
+7. Decode collision geometry and add other level semantics only after their
    resource layouts and coordinate transforms are independently validated.
-7. Keep native export blocked until unchanged parse/serialize identity,
+8. Keep native export blocked until unchanged parse/serialize identity,
    edited-data encoding, archive repacking, and game-side acceptance are
    demonstrated.

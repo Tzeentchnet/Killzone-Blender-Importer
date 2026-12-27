@@ -84,7 +84,10 @@ def create_packed_rgba_image(
     )
     image.file_format = "PNG"
     image.pack(data=png, data_len=len(png))
-    image.alpha_mode = "STRAIGHT"
+    # A native texture's alpha is data of its own: most opaque textures store
+    # zero in it. With straight alpha, Blender multiplies it into the colour
+    # when it uploads the image, and those texels turn black.
+    image.alpha_mode = "CHANNEL_PACKED"
     image.colorspace_settings.name = colorspace
     return image
 

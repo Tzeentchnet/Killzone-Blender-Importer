@@ -68,6 +68,7 @@ from .native_asset_catalog import (
     native_map_sort_key,
     scan_native_asset_catalog,
 )
+from .native_core_sections import CORE_STREAM_MAGIC
 from .native_decal import (
     DECAL_LIBRARY_CORE_PATH,
     NativeDecalDrawSpan,
@@ -124,7 +125,6 @@ from .mesh_format import (
     serialize_mesh,
 )
 from .native_static_mesh import (
-    CORE_STREAM_MAGIC,
     NativeStaticMesh,
     NativeStaticMeshAsset,
     NativeStaticMeshPacket,

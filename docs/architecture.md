@@ -3,7 +3,8 @@
 [Back to the project overview](../README.md)
 
 This document describes the implemented architecture of Killzone Asset Tools
-version 0.16.0.
+after version 0.16.0, as it is in this repository. The changes since then are
+not released yet.
 
 Format layouts, corpus measurements, decoding equations, and detailed runtime
 evidence belong in the [technical reference](./technical-reference.md). This
@@ -21,24 +22,26 @@ The implemented product supports:
 - strict `FILES.DAT` catalog parsing;
 - persistent discovery of importable maps, models, textures, and animation
   banks;
-- default-LOD static map import;
+- default-LOD map import with every object that the level places, its lights,
+  light and fog areas, sky, and grass;
 - standalone static-model import;
 - standalone skinned-model, Skeleton, and rigid-weight import, including
-  static meshes linked to a bone;
+  static meshes linked to a bone and the heads of characters;
 - compatible native animation baking to Blender Actions;
 - standalone texture import as packed Images;
 - exact decoding of the proven native texture families;
-- structural native Material nodes and bounded visible previews;
+- structural native Material nodes, and visible materials that combine all
+  layers with the game's blend equations;
 - a project-owned asset bundle format for controlled interchange tests.
 
 The project does not currently support:
 
 - writing edited Blender data back into native Killzone resources;
 - rebuilding or repacking `FILES*.DAT`;
-- collision geometry, AI, gameplay, path, effect, sound, or light import;
-- full native multi-pass material reconstruction;
-- runtime-generated decals;
-- automatic placement of skinned actors embedded in levels;
+- collision geometry, AI, gameplay, path, effect, or sound import;
+- reflections, moving textures, and the game's effects on the finished picture;
+- the expressions of faces;
+- runtime-generated decals, or actors that a level's scripts create;
 - game or recomp mod injection.
 
 These are architectural boundaries, not hidden or partially enabled features.
@@ -56,8 +59,10 @@ assumptions have been removed:
 | Blender 3.6 LTS was the target | The minimum is Blender 5.2. The extension manifest sets no maximum version; 5.2.2 and 5.3.0 are tested. |
 | Native import and export would be developed together | Native parsing is read-only. Native encoding remains blocked by explicit evidence gates. |
 | Recomp asset overrides and mod packages were part of the add-on architecture | Recomp integration is outside the current product boundary. Runtime evidence may inform parsers without creating an injection pipeline. |
-| Static levels could be reconstructed from `StaticMeshInstance` records alone | The verified graph also has collision-backed visual occurrences and hundreds of identity-placed direct roots. All three paths are required. |
-| A decoded texture was equivalent to final game shading | Textures are providers in a larger material and runtime pipeline. Visible Blender shaders are labeled bounded or diagnostic previews. |
+| Static levels could be reconstructed from `StaticMeshInstance` records alone | Levels also have collision-backed visual occurrences, and 3,307 other objects with a place of their own. |
+| Models that no instance refers to are world geometry at the origin (until 0.16.0) | All 753 of them belong to pickups, destructible objects, and similar types, which say where they go. Nothing is placed at identity without such an object. |
+| A decoded texture was equivalent to final game shading | Textures are providers in a larger material and runtime pipeline. The visible Blender shader combines all layers, and each material lists what it leaves out. |
+| Materials had to stay unlit without the game running (until 0.16.0) | The light of a surface comes from the light areas of the level, and can be computed from the file. |
 
 Calendar estimates, staffing tables, hypothetical format structures, and
 unimplemented exporter sketches were intentionally removed.
@@ -107,7 +112,12 @@ immutable Python data structures and explicit errors.
 
 Blender-facing adapters live at the package root:
 
-- `native_level_io.py`
+- `native_level_io.py` (map import and materials)
+- `native_level_objects.py` (the objects of a map, and their light)
+- `native_level_view.py` (fog and sky for a viewpoint)
+- `native_layer_nodes.py` (shader nodes for combined layers)
+- `native_grass_nodes.py` (geometry nodes for grass)
+- `native_model_meshes.py` (meshes of static and skinned models)
 - `native_static_io.py`
 - `native_skinned_io.py`
 - `native_animation_io.py`
@@ -151,7 +161,7 @@ Authorized ISO or extracted DAT directory
                     |
                     v
  Collections, Meshes, Armatures, Materials,
- packed Images, Empties, and slotted Actions
+ packed Images, Lights, Empties, and slotted Actions
 ```
 
 Most companion command-line tools use the same pure core without Blender. The
@@ -232,9 +242,11 @@ The cache stores:
 - resolved source path and source type;
 - container sizes;
 - naturally ordered map entries and display labels;
-- standalone texture entries;
-- uniquely selectable static and skinned model roots, with weapon names where
-  a `WeaponModelSetResource` supplies one;
+- standalone texture entries: files that are one texture, and textures with a
+  name of their own inside other files;
+- uniquely selectable static and skinned model roots, with the names of weapons
+  and characters where a `WeaponModelSetResource`, `HumanoidActorResource`, or
+  `MenuCharacterSelectResource` supplies one;
 - animation-bank paths, clip counts, and lightweight clip identities,
   durations, and playback modes;
 - explicit issues for unsupported candidates.
@@ -248,14 +260,15 @@ The validated NTSC-U scan produces:
 | Cached category | Count |
 |---|---:|
 | Maps | 47 |
-| Standalone textures | 19 |
-| Static model roots | 91 |
-| Skinned model roots | 161 |
-| Total model roots | 252 |
-| Animation banks | 352 |
+| Standalone textures | 156 |
+| Static model roots | 93 |
+| Skinned model roots | 165 |
+| Total model roots | 258 |
+| Animation banks | 353 |
 | Unsupported model-graph issues | 0 |
 
-Of these roots, 136 come from `allweapons.default.core`, which repeats six
+The textures are the 19 loading screens and 137 pictures of the main menu. Of
+the model roots, 136 come from `allweapons.default.core`, which repeats six
 mesh tokens. Copies are collapsed only when their object and CoreStream bytes
 match; a conflicting copy is still reported as an issue.
 
@@ -281,15 +294,16 @@ model by:
 - object index.
 
 Root tokens that remain duplicated after identical copies are collapsed are
-not selectable. Skinned roots that reach a `SkinnedBlendShapeResource` are not
-listed.
+not selectable. A `SkinnedBlendShapeResource` stands for a face with
+expressions, and is read as the plain mesh that it names as its fallback.
 
 [`native_weapon_set.py`](../io_scene_killzone/core/native_weapon_set.py) reads
 weapon names from `WeaponModelSetResource` records. The names only label
 entries, so an unrecognized record is skipped instead of failing the scan.
 
-Different appearance roots from the same character Core remain separate entries
-until stronger naming evidence is available.
+[`native_character.py`](../io_scene_killzone/core/native_character.py) reads the
+name of each character with its body and heads. Different appearances in one
+character Core have different names, such as `Helghast 3rd Soldier Variant 3`.
 
 ## 8. Generic Core framing
 
@@ -297,14 +311,17 @@ until stronger naming evidence is available.
 fixed Core header and string table. Strings retain raw bytes because not every
 entry is valid UTF-8.
 
-[`native_level.py`](../io_scene_killzone/core/native_level.py) contains the
-generic variant-5 typed-section walker used across levels, models, materials,
-Skeletons, and animations. It recognizes:
+[`native_core_sections.py`](../io_scene_killzone/core/native_core_sections.py)
+reads the sections of a Core in order, without searching for type names. Each
+section says where the next one begins, how its object directory is laid out,
+and which fields its objects have. `NativeCoreFields` uses that description to
+read fields by name. A section that does not lead to the next one, or to the end
+of the file, is an error.
 
-- expanded object directories;
-- compact instance directories;
-- animation BoneMap directories;
-- object-owned CoreStream ranges.
+Files of variant 1 have no CoreStream. Their objects hold the pixels, vertices,
+and tracks themselves, right after the list of chunk sizes. All readers accept
+both. [`native_core_files.py`](../io_scene_killzone/core/native_core_files.py)
+reads a Core with its CoreStream and the palette of the glow textures.
 
 `NativeObjectKey(section_offset, object_index)` is the stable directory
 identity. A 32-bit object token alone is not always unique.
@@ -327,6 +344,10 @@ The current validated corpus contains:
 decodes the verified DMA/VIF packet families into positions, normals, ADC
 state, UV sets, optional V4-8 color, auxiliary bytes, and triangle strips.
 
+[`native_mesh_settings.py`](../io_scene_killzone/core/native_mesh_settings.py)
+reads how the game draws a mesh: its place in the drawing order, its shadows,
+and the largest distance at which it is visible.
+
 [`native_level.py`](../io_scene_killzone/core/native_level.py) builds graphs of:
 
 - `RegularStaticMeshResource`;
@@ -347,31 +368,48 @@ generic static geometry path is used for current Blender imports.
 
 A level is not a flat mesh. The render plan contains:
 
-- direct graph roots placed at identity;
 - explicit `StaticMeshInstance` occurrences with source matrices;
 - explicit `CollisionMeshInstance` visual occurrences with source matrices;
-- `SimpleAnimatingSkinnedMeshInstance` metadata;
+- occurrences of all other placed objects, with the models of their other
+  states kept apart;
+- the models of grass;
+- models that no object of the level uses, also kept apart;
 - shared resource leaves and wrapper expansion.
+
+[`native_placement.py`](../io_scene_killzone/core/native_placement.py) reads the
+objects that place a model through another resource, and
+[`native_grass.py`](../io_scene_killzone/core/native_grass.py) reads grass.
 
 The verified 47-level graph has:
 
 - 5,896 static resource roots;
-- 3,158 roots referenced by static instances;
-- 1,985 roots referenced by collision-mesh instances;
-- 753 direct world roots;
-- 813 default-LOD direct leaf occurrences;
-- 22,109 default-LOD static-instance leaf occurrences;
-- 15,928 default-LOD collision-mesh-instance leaf occurrences.
+- 21,762 static instances with 22,109 default-LOD leaf occurrences;
+- 11,970 collision-mesh instances with 15,928 default-LOD leaf occurrences;
+- 3,307 other placed objects: 1,089 pickups, 998 destructible, 656 animated,
+  343 toggle, and 86 physics objects, 80 sensors, 30 control points, and 25
+  flags;
+- 682 models of other states of these;
+- 11 grass objects with 60,422 clumps;
+- 11 models without a place, in 6 levels.
 
-Importing only explicit instances would omit most stored world geometry.
+### 9.3 Lights, areas, and posed models
 
-### 9.3 Native textures
+[`native_zones.py`](../io_scene_killzone/core/native_zones.py) reads the lights,
+light areas, fog areas, and the sky of a level, and computes the light and the
+fog at a point as the game does. The 47 levels have 258 directional and 155 omni
+lights, 205 light areas, and 93 fog areas. 43 have a sky.
+
+[`native_posed_model.py`](../io_scene_killzone/core/native_posed_model.py)
+applies the clip with which the game starts an animated object, at its last pose
+if it plays once and at its first if it repeats.
+
+### 9.4 Native textures
 
 [`native_texture.py`](../io_scene_killzone/core/native_texture.py) decodes the
-19 proven self-contained variant-1 PSMT8/CSM1 textures.
+19 files that hold one PSMT8/CSM1 texture each, the loading screens.
 
 [`native_level_material.py`](../io_scene_killzone/core/native_level_material.py)
-handles embedded variant-5 texture definitions, including:
+handles all other texture definitions, including:
 
 - `INDEX_4`;
 - `INDEX_8`;
@@ -379,6 +417,8 @@ handles embedded variant-5 texture definitions, including:
 - `ALPHA_8`;
 - `RGBA_8888`;
 - `RGB_888`;
+- `GLOW_8`, with the palette that the game makes from
+  `effects/glow/glow-palette.act`;
 - animated texture references;
 - normal and complement palette candidates.
 
@@ -389,23 +429,27 @@ whose palette policy can select it.
 The full corpus has 13,891 physical variant-5 texture definitions. The 47
 levels contain 12,566 logical texture tokens.
 
-### 9.4 Materials
+### 9.5 Materials
 
 Native Materials are parsed structurally into ordered layers and preserved
 state. Each layer records its provider, operation, coordinate selector, wrap,
 filter, test, blend-related fields, palette policy, optional transforms, and
-opaque bytes.
+opaque bytes. The word after the last layer says what the surface is made of.
 
 The architecture separates:
 
 1. exact provider decoding;
 2. proven coordinate routing;
-3. bounded visible preview policy;
-4. unresolved final native composition.
+3. the plan for combining the layers;
+4. the shader nodes that carry out the plan.
 
-This prevents a decoded image from being mistaken for an exact final shader.
+[`native_layer_stack.py`](../io_scene_killzone/core/native_layer_stack.py) makes
+the plan. It turns each layer into a step with the game's blend equation, its
+source of color and alpha, and its alpha test, and lists every layer that it
+has to leave out with the reason. This prevents a material with a missing layer
+from being mistaken for a complete one.
 
-### 9.5 Skeletons and skinned geometry
+### 9.6 Skeletons and skinned geometry
 
 [`native_skeleton.py`](../io_scene_killzone/core/native_skeleton.py) parses the
 packed Skeleton hierarchy, names, attachments, bounds, categories, and
@@ -417,17 +461,19 @@ decodes regular skinned DMA/VIF packets and selector-to-bone assignments.
 [`native_skinned_model.py`](../io_scene_killzone/core/native_skinned_model.py)
 discovers graph roots, expands Multi nodes, selects LOD0, resolves one
 Skeleton, and selects the required materials and textures. It also resolves
-each `LinkedStaticMeshResource` to its static leaves and one named bone.
+each `LinkedStaticMeshResource` to its static leaves and one named bone, and
+adds the head of a character that has one in a second model. The bones of the
+two Skeletons rest within 0.07 mm of each other, so both use the body's.
 
-The importer currently creates one source-order bone influence at weight 1.0
-per target. Blend shapes are not connected.
+The importer creates one source-order bone influence at weight 1.0 per target.
+A face has its plain mesh. Its expressions are not read.
 
 The standalone importer interprets serialized temporary transforms as
 row-vector global inverse-bind matrices, transposes them for Blender, and
 inverts them to construct a candidate rest pose. This interpretation is
 recorded as diagnostic metadata.
 
-### 9.6 Animations
+### 9.7 Animations
 
 [`native_animation.py`](../io_scene_killzone/core/native_animation.py) decodes
 packed tracks, all nine time modes, fixed and adaptive translation, scale, all
@@ -440,7 +486,7 @@ native poses, and preserves clip policy.
 The Blender batch policy admits a clip only when its binding covers every
 source Skeleton bone. Extra bank tracks may remain unmatched and are recorded.
 
-### 9.7 Decals
+### 9.8 Decals
 
 [`native_decal.py`](../io_scene_killzone/core/native_decal.py) preserves the
 11 verified shared `DecalResource` policies and pure runtime-policy helpers.
@@ -457,17 +503,38 @@ level import.
 
 ```text
 Killzone <map>
-|-- Direct World (identity)
-`-- Props
-    |-- Static Instances
-    |-- Collision Mesh Instances
-    `-- Animated Skinned Instances (metadata only)
+|-- Sky
+|-- Props
+|   |-- Static Instances
+|   |-- Collision Mesh Instances
+|   |-- Pickups, Destructible Objects, ...
+|   `-- Grass
+|-- Other States             (turned off)
+|-- Models Without A Place   (turned off)
+`-- Lights And Areas         (turned off)
 ```
 
-Repeated occurrences remain distinct Blender objects while sharing exact
-decoded mesh datablocks. A collision-mesh occurrence uses its reflected
+[`native_level_objects.py`](../io_scene_killzone/native_level_objects.py) creates
+the objects. Repeated occurrences remain distinct Blender objects while sharing
+exact decoded mesh datablocks. A collision-mesh occurrence uses its reflected
 `General.MeshResource` for visible geometry and retains the companion
 collision-resource identity as metadata; collision geometry is not decoded.
+An animated object is a mesh in its first pose, without an Armature.
+
+A grass object is one Blender object with a point for each clump. Geometry nodes
+put the model on the points, so that thousands of clumps do not become
+thousands of objects. All are shown at the first level of detail and without
+wind.
+
+Each object stores six colors as custom properties: the light that the game
+computes for it from its light area, one for each side. The materials look them
+up. The Blender lights in the last collection are only for reference.
+
+Fog depends on the camera, which a file does not have. A map is imported
+without fog, and with the sky around all of it.
+[`native_level_view.py`](../io_scene_killzone/native_level_view.py) sets both
+for a viewpoint. The distance beyond which the game draws nothing is only stored,
+as `killzone_far_plane` on the fog areas.
 
 When **Import Map Textures** is disabled, the core skips Texture,
 AnimatedTexture, and Material decoding. Meshes use a diagnostic fallback
@@ -544,8 +611,8 @@ opt-in API policy.
 
 [`native_texture_io.py`](../io_scene_killzone/native_texture_io.py) creates a
 persistent packed Blender Image with source and decoded hashes. The
-**Import Texture** panel lists the cached variant-1 textures. Map and model
-imports create their referenced images automatically.
+**Import Texture** panel lists the loading screens and the named pictures of the
+main menu. Map and model imports create their referenced images automatically.
 
 ### 10.6 Project-owned bundle adapter
 
@@ -568,35 +635,65 @@ registered; the functions are available from Python. See
 Every serialized native layer remains inspectable. Visible output is connected
 only through named preview policies.
 
-### 11.1 Preview policies
+### 11.1 Combined layers
 
-The current policies are:
+With **Compose Material Layers** on, which is the default, a material is shown
+as `composed-layers`.
+[`native_layer_nodes.py`](../io_scene_killzone/native_layer_nodes.py) builds one
+group of nodes for each step of the plan, and works on display-encoded values,
+as the console does. The steps cover:
 
-- `layer0-write`: bounded direct-UV layer-0 `WRITE`, including proved
-  axis-aligned six-float scale/offset transforms;
+- the operations that write, add, and multiply, and `LAYERBUMPDOT3`;
+- texture color and alpha, with the console's scale in which 128 is 1;
+- the six sources of a layer's color: a constant, the vertex color, the light of
+  the object, combinations of these, and the single light of grass;
+- blend weights and vertex alpha as the source of alpha;
+- alpha tests, culling, UV sets, and texture transforms;
+- fog.
+
+Left out are reflections and other generated coordinates, and layers that move
+or change while the game runs. The profile is then
+`composed-native-layers-incomplete`, and
+`killzone_preview_skipped_layers_json` has the reasons. A surface without any
+other layer is clear, unless the missing one would cover it. Only then, or if an
+image is missing, the material keeps its plain diagnostic color. The finished picture has
+no bloom.
+
+Within one material, the result is the console's. What is behind a surface is
+added by Blender, in linear light. That would make a glow over other surfaces
+much too weak, so a material that only adds light also changes how much shows
+through. The result is then exact over black and over medium gray. See-through
+paint is left as Blender blends it.
+
+The nodes were compared with pictures of the KillzoneBevy renderer, which reads
+the same files, from the same viewpoints in ten levels. Four things still
+differ: bloom, reflections, scenery beyond the game's view distance, and, by a
+little, skies made of many layers.
+
+### 11.2 Single-layer policies
+
+With the option off, one of the older policies shows a single layer, or two:
+
+- `layer0-write`: bounded direct-UV layer-0 `WRITE`, including six-float
+  transforms;
 - `single-layer-*-alphaadd-v4-8`: exact admitted indexed `ALPHAADD` with
   Native V4-8 modulation;
-- `two-layer-alphaadd-layerbumpdot3`: bounded direct-UV0/UV1 HQ Grounds
-  composition using layer-1 alpha as a framebuffer multiplier;
 - `two-layer-maskedwrite-alphaadd-cutout`: artist-approximation foliage
   preview using a byte-quantized strict decoded-alpha cutout while preserving
   both native passes and their unresolved framebuffer behavior;
 - `diagnostic-color-layerN`: structurally selected decoded provider color;
 - `diagnostic-v4-8-color-layerN`: decoded provider color modulated by
-  serialized Native V4-8 outside exact depth/blend admission;
-- `layer0-write-plus-layerbumpdot3`: opt-in artist approximation that applies a
-  `LAYERBUMPDOT3` scalar layer to an admitted `WRITE` base;
-- `artist-fallback-layerN`: opt-in decoded color for Materials that no other
-  policy admits.
+  serialized Native V4-8 outside exact depth/blend admission.
 
-General unsupported multi-layer composition remains disconnected.
+`artist-fallback-layerN` is an opt-in decoded color for Materials that nothing
+else admits, in both cases.
 
 Connected previews replace the diagnostic Principled surface with an unlit
 Emission shader at strength 1.0, mixed with a Transparent shader when alpha is
 used. Map and model imports switch the scene to the Standard view transform by
 default so that these colors are not tone-mapped.
 
-### 11.2 V4-8 modulation
+### 11.3 V4-8 modulation
 
 For admitted source-color paths, the preview uses:
 
@@ -617,43 +714,14 @@ serialized V4-8 is `(37, 36, 32, 128)`. A texture-only diagnostic renders
 white; the V4-8 diagnostic produces the evidenced dark gray-brown tint. Its
 `z_write=1` state remains outside exact `ALPHAADD` admission.
 
-### 11.3 Bounded HQ Grounds layer multiplier
-
-HQ Grounds target Materials `0x0054515A` and `0x005450C0` admit a separate
-narrow two-layer policy. The same structural gate also admits `0x005452A4`,
-`0x005453AC`, and `0x0054D4EA`. Layer 0 is indexed `ALPHAADD` on UV0. Layer
-1 is `ALPHA_8` `LAYERBUMPDOT3` on clamped UV1 with TFX policy 3. Their
-packets do carry Native V4-8, with alpha exactly 127. The VU color-stream
-alpha-divide-by-two continuations truncate that lane to fragment alpha 63;
-the no-color-stream fragment `0x62` and its constant alpha 64 do not apply to
-these records. GS HIGHLIGHT and blend policy `0x89` reduce to:
-
-```text
-fragmentAlphaByte = trunc(127 / 2) = 63
-sourceAlphaByte = min(detailAlphaByte + 63, 255)
-previewRGB = layer0RGB * sourceAlphaByte / 128
-```
-
-The detail layer is a scalar mask, not a normal map. The Blender graph keeps
-factors above one so the native brightening range remains visible, evaluates
-the product in display-gamma space, and saturates the result at 1.0. It cannot
-reproduce framebuffer content that existed before layer 0, exact GS byte
-quantization, or the complete native lighting term.
-Lighting mode 1 applies the serialized V4-8 RGB modulation to the base
-preview. Materials with a different V4-8 alpha range, different state,
-generated coordinates, optional transforms, or extra layers are not admitted.
-
 ### 11.4 Unresolved material behavior
 
 The following remain unresolved or only partially bounded:
 
-- general multi-pass composition;
-- generated coordinate routes;
-- rotated or sheared six-float transform convention;
-- dynamic GLOW palette selection;
-- runtime Material mutation;
-- complete PS2 alpha and framebuffer behavior outside captured families;
-- exact native lighting for every material family.
+- reflections and other generated coordinate routes;
+- runtime Material mutation, and textures that play frames;
+- exact GS byte truncation, which the nodes do not repeat;
+- the drawing order of transparent surfaces, which Blender decides by object.
 
 Preview metadata must state these limits.
 
@@ -665,10 +733,12 @@ preferences, dynamic cached selectors, operators, and the **KZ Tools** sidebar.
 The sidebar has a parent panel with four collapsible sub-panels, shown once a
 valid cache exists:
 
-- **Material Preview** — view transform and opt-in artist modes for all imports
-- **Import Map** — full static render graph plus authored prop placements
+- **Material Preview** — view transform, combined layers, and the opt-in
+  fallback for all imports
+- **Import Map** — everything that a level places; after an import, also the
+  buttons for fog and sky
 - **Import Model** — standalone definition/model preview without map placement
-- **Import Texture** — standalone variant-1 textures; closed by default
+- **Import Texture** — loading screens and menu pictures; closed by default
 
 ISO or DAT selection and animation writer settings are intentionally located
 in add-on preferences rather than per scene.
@@ -680,9 +750,9 @@ models with no model-Core clips show a bounded hint to try
 heuristic.
 
 The scan is manual because it reads and validates hundreds of Core headers and
-selected object directories. Cache schema 3 records weapon models and
-lightweight clip metadata so model and bank selection can rebuild the checklist
-without decoding animation payloads. The resulting cache avoids repeating that work
+selected object directories. Cache schema 4 records the names of weapons,
+characters, and pictures, and lightweight clip metadata so model and bank
+selection can rebuild the checklist without decoding animation payloads. The resulting cache avoids repeating that work
 for every Blender file. Upgrading from an earlier schema requires one rescan.
 
 The scan reports progress through the mouse cursor. **Show Skipped Candidates**
@@ -755,9 +825,12 @@ The `tests/test_*.py` suite covers:
 - packed animation codecs and sampling;
 - decal policies;
 - repeated mesh resources, linked static weapons, and weapon names;
+- fields by name, files without a CoreStream, and characters with their heads;
+- placed objects, grass, lights, light and fog areas, and the plan for combining
+  layers;
 - cache serialization, map labels, and ordering.
 
-At version 0.16.0 the suite contains 101 passing tests.
+The suite contains 147 passing tests.
 
 ### 15.2 Blender smoke test
 
@@ -770,7 +843,8 @@ behavior, including:
   authored repeat-tile offsets;
 - axis-aligned six-float UV transforms, mixed-axis wrap, and native alpha-test
   comparisons;
-- map collection and instance structure;
+- map collection and instance structure, with placed objects, other states,
+  posed models, grass, lights, areas, sky, and fog;
 - geometry-only map policy;
 - static model import;
 - Armature, weights, and deformation, including linked static weapons;
@@ -779,8 +853,10 @@ behavior, including:
 - exact Native V4-8 color storage;
 - legacy and optimized Action baking, selected-clip batching, constant-channel
   reduction, automatic fallback, and repeat policy;
-- exact, bounded, and diagnostic material preview graphs, including the
-  HQ Grounds layer multiplier, MASKEDWRITE foliage cutout, and artist modes;
+- the nodes for combined layers, light, and fog, whose results are evaluated
+  and compared with the equations;
+- bounded and diagnostic material preview graphs, including the MASKEDWRITE
+  foliage cutout and the artist fallback;
 - panel and operator registration, cached selectors, and texture import;
 - add-on-preference animation settings and the shared-bank character hint.
 
@@ -805,6 +881,11 @@ io_scene_killzone/
 |-- blender_manifest.toml
 |-- operators.py
 |-- native_level_io.py
+|-- native_level_objects.py
+|-- native_level_view.py
+|-- native_layer_nodes.py
+|-- native_grass_nodes.py
+|-- native_model_meshes.py
 |-- native_static_io.py
 |-- native_skinned_io.py
 |-- native_animation_io.py
@@ -819,8 +900,17 @@ io_scene_killzone/
     |-- iso9660.py
     |-- killzone_dat.py
     |-- core_format.py
+    |-- native_core_sections.py
+    |-- native_core_files.py
     |-- native_asset_catalog.py
+    |-- native_character.py
     |-- native_level.py
+    |-- native_placement.py
+    |-- native_posed_model.py
+    |-- native_zones.py
+    |-- native_grass.py
+    |-- native_mesh_settings.py
+    |-- native_layer_stack.py
     |-- native_static_geometry.py
     |-- native_static_mesh.py
     |-- native_static_model.py
@@ -856,7 +946,13 @@ docs/
 | Cache discovery in add-on preferences | Scanning is source-wide, while selections are used across Blender files. |
 | Identify objects by directory key plus token | Tokens are not always unique within a Core. |
 | Expand Multi and select LOD child zero | Matches the current bounded default-LOD policy. |
-| Import direct roots plus static and collision-backed visual instances | Required by the measured level render graph. |
+| Place only what an object of the level places | Every model without an instance turned out to belong to an object with a place. |
+| Import what the level does not show at first into collections that are turned off | Keeps destroyed objects, captured flags, and unused models available without hiding the normal ones. |
+| Store the light of an object as custom properties, and look it up in the material | The game computes light by object, not by pixel. This needs no Blender lights and shows the same in every shading mode that draws materials. |
+| Import without fog, and set it for a viewpoint on demand | The fog of the game depends on the camera. |
+| Pose animated level objects without an Armature | A level has dozens of them, and the model can still be imported with its bones. |
+| Draw grass as instances on points | The largest field has 17,138 clumps. |
+| Correct static normals by 15, and add the game's own error only to its light | The exporter centered the 5-bit parts on 15. The game reads them around 15.5, which matters only where its light is copied. |
 | Pack decoded images | Blender pixel buffers otherwise may not survive reopening. |
 | Use one rigid weight per skinned target | Matches the verified selector semantics. |
 | Require full Skeleton coverage for automatic batch clips | Avoids silently binding unrelated animation banks. |
@@ -872,30 +968,25 @@ Work is prioritized by evidence gates rather than calendar phases.
 
 ### 18.1 Discovery and workflow
 
-- add search and filtering for large model and animation-clip lists;
-- derive stronger appearance names when serialized naming evidence is found.
+- add search and filtering for large model and animation-clip lists.
 
 ### 18.2 Materials
 
-- capture and reproduce additional GS-state families;
-- prove generated-coordinate and rotated/sheared optional-transform
-  equations;
-- determine dynamic GLOW palette sources;
-- separate more exact families from diagnostic color policies;
+- add reflections, whose coordinates the game generates from the camera;
+- play the frames of animated textures, and move layers that scroll;
 - validate material output against bounded runtime captures.
 
 ### 18.3 Level systems
 
-- connect `SimpleAnimatingSkinnedMeshInstance` records to standalone model and
-  animation import;
-- prove proximity-parent transform composition;
+- read portals and the visibility between zones;
+- add wind to grass;
 - decode collision-resource geometry and add gameplay-object inspection only
   after their layouts and semantics are independently bounded;
 - preserve higher-LOD data without selecting it by default.
 
 ### 18.4 Skinned models and animations
 
-- connect blend-shape resources;
+- read the expressions of faces as shape keys;
 - strengthen inverse-bind/rest-pose evidence;
 - improve per-clip compatibility explanations and shared-bank discovery;
 - expand real-corpus acceptance tests for affine residual policies.

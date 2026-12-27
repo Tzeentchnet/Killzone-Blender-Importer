@@ -10,6 +10,7 @@ import sys
 import tempfile
 import traceback
 from types import SimpleNamespace
+from unittest import mock
 
 WORKSPACE = Path(__file__).resolve().parents[1]
 if str(WORKSPACE) not in sys.path:
@@ -20,12 +21,15 @@ from mathutils import Matrix
 
 import io_scene_killzone
 import io_scene_killzone.native_animation_io as native_animation_io
+import io_scene_killzone.native_texture_io as native_texture_io
 import io_scene_killzone.operators as native_operators
 from io_scene_killzone.core.bundle import Bundle
 from io_scene_killzone.core.core_format import CoreHeader
+from io_scene_killzone.core.errors import CoreFormatError
 from io_scene_killzone.core.native_animation_resource import (
     parse_native_animation_library,
 )
+from io_scene_killzone.core.native_core_files import NativeCoreFiles
 from io_scene_killzone.core.native_level import (
     NativeCollisionMeshInstance,
     NativeLevel,
@@ -86,10 +90,21 @@ from io_scene_killzone.native_skinned_io import (
 from io_scene_killzone.native_static_io import (
     import_native_static_model_data,
 )
-from io_scene_killzone.native_texture_io import create_native_texture_image
+from io_scene_killzone.native_texture_io import (
+    create_native_texture_image,
+    import_native_texture,
+)
 from io_scene_killzone.scene_io import export_bundle, import_bundle
+from tests.blender_layer_checks import (
+    check_affine_uv_transform,
+    check_native_fog,
+    check_native_layer_composition,
+    check_native_zone_light,
+)
+from tests.blender_level_checks import check_native_level_objects
 from tests.support import (
     create_fixture_bundle,
+    create_fixture_menu_core,
     create_fixture_native_texture_core,
 )
 from tests.test_native_skinned import (
@@ -98,7 +113,7 @@ from tests.test_native_skinned import (
 )
 from tests.test_native_animation import _animation_library_fixture
 from tests.test_native_level_material import (
-    _bounded_layerbumpdot3_fixture,
+    _layerbumpdot3_fixture,
     _index8_texture,
     _layer,
     _object as _core_object,
@@ -603,6 +618,9 @@ def _check_packed_level_images_and_reuse() -> None:
     assert first_image["killzone_packed_encoding"] == "lossless-png-rgba8"
     assert tuple(first_image.size) == (width, height)
     assert first_image.colorspace_settings.name == "sRGB"
+    # Straight alpha is multiplied into the colour on upload, which turns
+    # every opaque texel with a stored alpha of zero black.
+    assert first_image.alpha_mode == "CHANNEL_PACKED"
     assert first_image.use_fake_user is False
     assert first_image.users >= 1
     pixels = [0.0] * (width * height * 4)
@@ -659,7 +677,8 @@ def _check_reimport_keeps_unsampled_images() -> None:
             + bytes(0x1C)
             + b"".join(
                 struct.pack("<If", token, 0.1) for token in frame_tokens
-            ),
+            )
+            + struct.pack("<f", 1.0),
         )
     )
     objects.append(
@@ -864,8 +883,40 @@ def _check_linked_static_weapon() -> None:
     )
 
 
+def _check_named_texture_import() -> None:
+    """A picture is found by its token in a file that has several."""
+
+    files = NativeCoreFiles(create_fixture_menu_core(), b"", b"")
+    with mock.patch.object(
+        native_texture_io, "read_native_core_files", return_value=files
+    ):
+        image = import_native_texture(
+            "synthetic.iso",
+            "lumps/menu.fixture.core",
+            texture_name="level_02",
+            texture_token=0x204,
+        )
+        try:
+            import_native_texture(
+                "synthetic.iso",
+                "lumps/menu.fixture.core",
+                texture_name="missing",
+                texture_token=0x999,
+            )
+        except CoreFormatError as exc:
+            assert "no texture 0x00000999" in str(exc)
+        else:
+            raise AssertionError("A missing texture was imported")
+    assert image.name.startswith("level_02")
+    assert tuple(image.size) == (16, 8)
+    assert image["kz_texture_token"] == "0x00000204"
+    pixel = tuple(round(value * 255.0) for value in image.pixels[:4])
+    assert pixel == (4, 7, 9, 255), pixel
+    bpy.data.images.remove(image)
+
+
 def _check_artist_material_modes() -> None:
-    layers, textures = _bounded_layerbumpdot3_fixture(0)
+    layers, textures = _layerbumpdot3_fixture(0)
     base_layer, detail_layer = layers
     write_layer = replace(base_layer, operation=0)
     material_token = 0x00ABD000
@@ -878,6 +929,7 @@ def _check_artist_material_modes() -> None:
             key=NativeObjectKey(0x200, 1),
             object_id=material_token,
             layers=native_layers,
+            surface=27,
             opaque_header=b"",
             opaque_trailer=b"",
         )
@@ -890,6 +942,8 @@ def _check_artist_material_modes() -> None:
             source_path=None,
         )
         material = materials[material_token]
+        assert material["killzone_surface_name"] == "Wood"
+        assert " Wood" in material.name
         mesh = bpy.data.meshes.new(f"{name} Mesh")
         mesh.from_pydata(
             ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)),
@@ -903,7 +957,7 @@ def _check_artist_material_modes() -> None:
         bpy.context.scene.collection.objects.link(obj)
         return material, obj
 
-    material, obj = build((write_layer, detail_layer), "artist_off")
+    material, obj = build((write_layer, detail_layer), "single_layer")
     counts = enable_bounded_native_material_previews(
         (material,),
         (obj,),
@@ -911,56 +965,26 @@ def _check_artist_material_modes() -> None:
         include_color_diagnostics=True,
     )
     assert counts["write"] == 1
-    assert "write_layerbumpdot3" not in counts
+    assert "composed" not in counts
     assert material["killzone_preview_mode"] == "layer0-write"
 
-    material, obj = build((write_layer, detail_layer), "artist_on")
+    material, obj = build((write_layer, detail_layer), "composed")
     counts = enable_bounded_native_material_previews(
         (material,),
         (obj,),
         include_write=True,
         include_color_diagnostics=True,
-        artist_lightmap_layers=True,
+        compose_layers=True,
     )
     assert counts["write"] == 0
-    assert counts["write_layerbumpdot3"] == 1
-    assert (
-        material["killzone_preview_mode"]
-        == "layer0-write-plus-layerbumpdot3"
-    )
-    assert material["killzone_shader_profile"] == "artist-approximation"
-    assert (
-        material["killzone_preview_fragment_alpha_source"]
-        == "constant-64-unlit-route"
-    )
-    nodes = material.node_tree.nodes
-    assert (
-        nodes["Native Artist Layer 1 Fragment Alpha"]
-        .inputs[1]
-        .default_value
-        == 64.0
-    )
-    assert (
-        nodes["Killzone Preview Emission"]
-        .inputs["Color"]
-        .links[0]
-        .from_node.name
-        == "Native Artist Layer 1 Framebuffer Clamp"
-    )
-    assert (
-        nodes["Native Artist Layer 1 Framebuffer Scale"]
-        .inputs[0]
-        .links[0]
-        .from_node.name
-        == "Native Texture Layer 0"
-    )
-    assert (
-        nodes["Native Artist Layer 1 Alpha Byte"]
-        .inputs[0]
-        .links[0]
-        .from_node.name
-        == "Native Texture Layer 1"
-    )
+    assert counts["composed"] == 1
+    assert material["killzone_preview_mode"] == "composed-layers"
+    assert material["killzone_shader_profile"] == "composed-native-layers"
+    assert json.loads(material["killzone_preview_layer_indices_json"]) == [
+        0,
+        1,
+    ]
+    assert not material.use_backface_culling
 
     unresolved = replace(base_layer, operation=7)
     material, obj = build((unresolved,), "fallback_off")
@@ -1138,7 +1162,14 @@ def _check_catalog_ui_helpers() -> None:
     original_import = native_operators.import_native_texture
     imported: list[tuple[str, str]] = []
 
-    def fake_import(source_path: str, asset_path: str) -> bpy.types.Image:
+    def fake_import(
+        source_path: str,
+        asset_path: str,
+        *,
+        texture_name: str,
+        texture_token: int,
+    ) -> bpy.types.Image:
+        assert (texture_name, texture_token) == ("fixture_texture", 0)
         imported.append((source_path, asset_path))
         return bpy.data.images.new("KZ Fixture Texture", 4, 2)
 
@@ -1384,7 +1415,7 @@ def run() -> None:
             )
             assert (
                 level_result.root_collection[
-                    "killzone_bounded_layerbumpdot3_preview_count"
+                    "killzone_composed_preview_count"
                 ]
                 == 0
             )
@@ -1436,16 +1467,11 @@ def run() -> None:
                 )
                 == level_result.collision_instance_collection
             )
-            assert (
-                level_result.props_collection.children.get(
-                    "Animated Skinned Instances (metadata only)"
-                )
-                == level_result.animated_instance_collection
-            )
             assert len(level_result.static_instance_objects) == 3
             assert len(level_result.collision_instance_objects) == 2
-            assert len(level_result.animated_instance_objects) == 1
-            assert len(level_result.prop_objects) == 6
+            assert level_result.placed_objects == ()
+            assert level_result.sky_object is None
+            assert len(level_result.prop_objects) == 5
             assert len(level_result.objects) == 6
             assert all(obj.type == "MESH" for obj in level_result.objects)
             assert level_result.unique_mesh_count == 4
@@ -1542,40 +1568,18 @@ def run() -> None:
                 _NATIVE_BLENDER_UV1_WITH_FALLBACK,
             )
 
-            direct_object = next(
-                obj
-                for obj in level_result.objects
-                if obj["killzone_path"] == "direct"
-            )
-            assert not direct_object["killzone_explicit_instance"]
+            (unplaced_object,) = level_result.unplaced_objects
+            assert unplaced_object["killzone_path"] == "unplaced"
+            assert not unplaced_object["killzone_explicit_instance"]
             assert (
-                direct_object["killzone_occurrence_kind"]
-                == "implicit-direct-world"
+                unplaced_object["killzone_occurrence_kind"]
+                == "model-without-a-place"
             )
-            assert direct_object.parent is None
+            assert unplaced_object.parent is None
             assert (
-                direct_object["killzone_leaf_object_id"] == "0x00003000"
-            )
-            assert not any(
-                obj.get("killzone_path") == "direct"
-                and obj.get("killzone_leaf_object_id") == "0x00003500"
-                for obj in level_result.objects
+                unplaced_object["killzone_leaf_object_id"] == "0x00003000"
             )
 
-            animated_owner = level_result.animated_instance_objects[0]
-            assert animated_owner.parent is None
-            assert (
-                animated_owner["killzone_parenting_status"]
-                == "reference-preserved-composition-order-unresolved"
-            )
-            assert (
-                animated_owner["killzone_resource_type"]
-                == "RegularSkinnedMeshResource"
-            )
-            assert (
-                animated_owner["killzone_default_animation_token"]
-                == "0x00009000"
-            )
             assert (
                 level_result.root_collection["killzone_static_prop_count"]
                 == 3
@@ -1591,7 +1595,7 @@ def run() -> None:
                 == 2
             )
             assert (
-                level_result.root_collection["killzone_prop_count"] == 6
+                level_result.root_collection["killzone_prop_count"] == 5
             )
             assert (
                 level_result.root_collection[
@@ -2038,6 +2042,8 @@ def run() -> None:
                         "coordinate_selector": 0,
                         "palette_policy": "normal",
                         "alpha_scalar": 255,
+                        "alpha_source_mode": 1,
+                        "color_source_mode": 1,
                         "fade_mode": 2,
                         "matrix_4x4": None,
                         "transform_6f": None,
@@ -2148,14 +2154,14 @@ def run() -> None:
             index8_layer.update(
                 {
                     "flags": 0,
-                    "lighting_mode": 1,
+                    "culling_mode": 1,
                     "z_write": 0,
                     "framebuffer_selector": 1,
                     "depth_comparison": 3,
                     "alpha_test": 7,
                     "alpha_reference": 0,
                     "texture_enabled": 1,
-                    "tfx_policy": 1,
+                    "color_source_mode": 1,
                     "alpha_source_mode": 0,
                     "fade_mode": 0,
                     "vu_features": [False, False],
@@ -2184,255 +2190,6 @@ def run() -> None:
             assert (
                 preview_material["killzone_preview_pixel_format"]
                 == "INDEX_8"
-            )
-
-            composition_material = bpy.data.materials.new(
-                "Synthetic ALPHAADD LAYERBUMPDOT3"
-            )
-            composition_nodes = composition_material.node_tree.nodes
-            composition_links = composition_material.node_tree.links
-            composition_nodes.clear()
-            composition_output = composition_nodes.new(
-                "ShaderNodeOutputMaterial"
-            )
-            composition_principled = composition_nodes.new(
-                "ShaderNodeBsdfPrincipled"
-            )
-            composition_links.new(
-                composition_principled.outputs["BSDF"],
-                composition_output.inputs["Surface"],
-            )
-            composition_base_image = bpy.data.images.new(
-                "Synthetic LayerBumpDot3 Base",
-                width=1,
-                height=1,
-                alpha=True,
-            )
-            composition_detail_image = bpy.data.images.new(
-                "Synthetic LayerBumpDot3 Detail",
-                width=1,
-                height=1,
-                alpha=True,
-            )
-            composition_base = composition_nodes.new(
-                "ShaderNodeTexImage"
-            )
-            composition_base.name = "Native Texture Layer 0"
-            composition_base.image = composition_base_image
-            composition_base.extension = "REPEAT"
-            composition_base["killzone_layer_index"] = 0
-            composition_base["killzone_operation"] = 5
-            composition_base["killzone_coordinate_route_status"] = (
-                "connected-native-uv0"
-            )
-            composition_detail = composition_nodes.new(
-                "ShaderNodeTexImage"
-            )
-            composition_detail.name = "Native Texture Layer 1"
-            composition_detail.image = composition_detail_image
-            composition_detail.extension = "EXTEND"
-            composition_detail["killzone_layer_index"] = 1
-            composition_detail["killzone_operation"] = 18
-            composition_detail["killzone_coordinate_route_status"] = (
-                "connected-native-uv1"
-            )
-            composition_uv0 = composition_nodes.new("ShaderNodeUVMap")
-            composition_uv0.name = "Native Layer 0 UV0"
-            composition_uv0.uv_map = "Native UV0"
-            composition_links.new(
-                composition_uv0.outputs["UV"],
-                composition_base.inputs["Vector"],
-            )
-            composition_uv1 = composition_nodes.new("ShaderNodeUVMap")
-            composition_uv1.name = "Native Layer 1 UV1"
-            composition_uv1.uv_map = "Native UV1"
-            composition_links.new(
-                composition_uv1.outputs["UV"],
-                composition_detail.inputs["Vector"],
-            )
-            composition_layers = [
-                {
-                    "index": 0,
-                    "kind": "texture",
-                    "operation": 5,
-                    "operation_name": "ALPHAADD",
-                    "lighting_mode": 1,
-                    "pixel_format": "INDEX_8",
-                    "coordinate_route_status": "connected-native-uv0",
-                },
-                {
-                    "index": 1,
-                    "kind": "texture",
-                    "operation": 18,
-                    "operation_name": "LAYERBUMPDOT3",
-                    "lighting_mode": 1,
-                    "pixel_format": "ALPHA_8",
-                    "coordinate_route_status": "connected-native-uv1",
-                },
-            ]
-            composition_material["killzone_core_local_token"] = (
-                "0x00004000"
-            )
-            composition_material[
-                "killzone_bounded_layerbumpdot3_candidate"
-            ] = True
-            composition_material["killzone_layers_json"] = json.dumps(
-                composition_layers
-            )
-            composition_mesh = bpy.data.meshes.new(
-                "Synthetic LayerBumpDot3 Mesh"
-            )
-            composition_mesh.from_pydata(
-                ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)),
-                (),
-                ((0, 1, 2),),
-            )
-            composition_mesh.uv_layers.new(name="Native UV0")
-            composition_mesh.uv_layers.new(name="Native UV1")
-            composition_mesh.materials.append(composition_material)
-            composition_object = bpy.data.objects.new(
-                "Synthetic LayerBumpDot3 Object",
-                composition_mesh,
-            )
-            bpy.context.scene.collection.objects.link(composition_object)
-
-            composition_mesh.color_attributes.new(
-                name="Native V4-8",
-                type="BYTE_COLOR",
-                domain="POINT",
-            )
-            preview_counts = enable_bounded_native_material_previews(
-                (composition_material,),
-                (composition_object,),
-                include_write=False,
-            )
-            assert preview_counts == {"write": 0, "alphaadd": 0}
-            composition_mesh[
-                "killzone_material_v4_8_presence_json"
-            ] = json.dumps({"0x00004000": True})
-            preview_counts = enable_bounded_native_material_previews(
-                (composition_material,),
-                (composition_object,),
-                include_write=False,
-            )
-            assert preview_counts == {"write": 0, "alphaadd": 0}
-            composition_mesh[
-                "killzone_material_v4_8_presence_json"
-            ] = json.dumps({"0x00004000": False})
-            composition_mesh[
-                "killzone_material_v4_8_alpha_range_json"
-            ] = json.dumps({"0x00004000": [127, 127]})
-            preview_counts = enable_bounded_native_material_previews(
-                (composition_material,),
-                (composition_object,),
-                include_write=False,
-            )
-            assert preview_counts == {"write": 0, "alphaadd": 0}
-            composition_mesh[
-                "killzone_material_v4_8_presence_json"
-            ] = json.dumps({"0x00004000": True})
-
-            preview_counts = enable_bounded_native_material_previews(
-                (composition_material,),
-                (composition_object,),
-                include_write=False,
-            )
-            assert preview_counts == {
-                "write": 0,
-                "alphaadd": 0,
-                "layerbumpdot3": 1,
-            }
-            assert (
-                composition_material["killzone_preview_mode"]
-                == "two-layer-alphaadd-layerbumpdot3"
-            )
-            assert (
-                composition_material["killzone_shader_profile"]
-                == "bounded-native-preview"
-            )
-            assert composition_detail.extension == "EXTEND"
-            assert (
-                composition_detail.inputs["Vector"]
-                .links[0]
-                .from_node.name
-                == "Native Layer 1 UV1"
-            )
-            assert (
-                composition_detail["killzone_preview_role"]
-                == "framebuffer-alpha-multiplier-not-normal-map"
-            )
-            assert (
-                composition_nodes["Native Layer 1 Alpha Byte"].operation
-                == "MULTIPLY"
-            )
-            assert (
-                composition_nodes[
-                    "Native Layer 1 Fragment Alpha"
-                ].inputs[1].default_value
-                == 63.0
-            )
-            assert (
-                composition_nodes[
-                    "Native Layer 1 HIGHLIGHT Clamp"
-                ].operation
-                == "MINIMUM"
-            )
-            assert (
-                composition_nodes[
-                    "Native Layer 1 HIGHLIGHT Clamp"
-                ].inputs[1].default_value
-                == 255.0
-            )
-            assert (
-                composition_nodes[
-                    "Native Layer 1 GS Multiplier"
-                ].inputs[1].default_value
-                == 128.0
-            )
-            assert (
-                composition_principled.inputs["Base Color"]
-                .links[0]
-                .from_node.name
-                == "Native LayerBumpDot3 Framebuffer Clamp"
-            )
-            assert (
-                composition_nodes[
-                    "Native LayerBumpDot3 Framebuffer Scale"
-                ].inputs[0]
-                .links[0]
-                .from_node.name
-                == "Native Layer 0 RGB Clamp"
-            )
-            assert (
-                composition_nodes[
-                    "Native LayerBumpDot3 Framebuffer Scale"
-                ].inputs[3]
-                .links[0]
-                .from_node.name
-                == "Native Layer 1 GS Multiplier Display Gamma"
-            )
-            assert (
-                composition_nodes[
-                    "Native Layer 1 GS Multiplier Display Gamma"
-                ].operation
-                == "POWER"
-            )
-            assert (
-                composition_material[
-                    "killzone_preview_v4_8_alpha_byte"
-                ]
-                == 127
-            )
-            assert (
-                composition_output.inputs["Surface"]
-                .links[0]
-                .from_node.name
-                == "Killzone Preview Emission"
-            )
-            assert not any(
-                link.to_socket.name == "Normal"
-                for link in composition_material.node_tree.links
-                if link.from_node == composition_detail
             )
 
             masked_material = bpy.data.materials.new(
@@ -2587,19 +2344,6 @@ def run() -> None:
                 )
             )
 
-            composition_layers[1][
-                "coordinate_route_status"
-            ] = "connected-native-uv0"
-            composition_material["killzone_layers_json"] = json.dumps(
-                composition_layers
-            )
-            preview_counts = enable_bounded_native_material_previews(
-                (composition_material,),
-                (composition_object,),
-                include_write=False,
-            )
-            assert preview_counts == {"write": 0, "alphaadd": 0}
-
             color_layer = dict(index8_layer)
             color_layer.update(
                 {
@@ -2607,7 +2351,8 @@ def run() -> None:
                     "operation_name": "ALPHAADD",
                     "resource_token": "0x00002000",
                     "z_write": 1,
-                    "tfx_policy": 2,
+                    "color_source_mode": 1,
+                    "alpha_source_mode": 1,
                 }
             )
             assert (
@@ -2717,27 +2462,13 @@ def run() -> None:
             assert preview_counts["color"] == 1
             assert preview_material["killzone_preview_alpha_connected"]
 
-            transformed_write = dict(color_layer)
-            transformed_write.update(
-                {
-                    "operation": 0,
-                    "operation_name": "WRITE",
-                    "coordinate_route_status": (
-                        "preserved-unconnected-transform-"
-                        "convention-unresolved"
-                    ),
-                    "transform_6f": [
-                        0.9878843,
-                        -0.1551932,
-                        0.1551936,
-                        0.9878841,
-                        -0.0836546,
-                        -0.0715389,
-                    ],
-                }
+            # Without a vertex-color source the attribute is not used.
+            plain_layer = dict(color_layer)
+            plain_layer.update(
+                {"color_source_mode": 2, "alpha_source_mode": 0}
             )
             preview_material["killzone_layers_json"] = json.dumps(
-                [transformed_write]
+                [plain_layer]
             )
             preview_counts = enable_bounded_native_material_previews(
                 (preview_material,),
@@ -2746,11 +2477,9 @@ def run() -> None:
                 include_color_diagnostics=True,
             )
             assert preview_counts["color"] == 1
-            assert preview_material["killzone_preview_transform_ignored"]
-            assert not principled.inputs["Alpha"].links
             assert (
-                image_node.inputs["Vector"].links[0].from_node.name
-                == "Native Layer 0 Diagnostic UV0"
+                preview_material["killzone_preview_mode"]
+                == "diagnostic-color-layer0"
             )
 
             axis_transform_material = bpy.data.materials.new(
@@ -2908,14 +2637,22 @@ def run() -> None:
         _check_reimport_keeps_unsampled_images()
         _check_texture_log()
         _check_linked_static_weapon()
+        _check_named_texture_import()
         _check_artist_material_modes()
+        check_native_layer_composition()
+        check_native_zone_light()
+        check_native_fog()
+        check_affine_uv_transform()
+        check_native_level_objects(
+            _synthetic_prop_level(), _synthetic_skinned_model()
+        )
         _check_failed_import_rollback()
         _check_native_v4_8_colors_are_exact()
         _check_catalog_ui_helpers()
 
         scene = bpy.context.scene
         assert scene.kz_use_standard_view_transform is True
-        assert scene.kz_material_artist_lightmaps is False
+        assert scene.kz_material_compose_layers is True
         assert scene.kz_material_artist_fallback is False
         scene.view_settings.view_transform = "AgX"
         native_operators._apply_preview_view_transform(scene)
@@ -2925,9 +2662,9 @@ def run() -> None:
         scene.kz_use_standard_view_transform = False
         native_operators._apply_preview_view_transform(scene)
         assert scene.view_settings.view_transform == "AgX"
-        scene.kz_material_artist_lightmaps = True
+        scene.kz_material_compose_layers = False
         options = native_operators._material_preview_options(scene)
-        assert options.artist_lightmap_layers is True
+        assert options.compose_layers is False
         assert options.artist_fallback is False
     finally:
         io_scene_killzone.unregister()

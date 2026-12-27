@@ -666,11 +666,20 @@ def parse_regular_skinned_resource(
     chunk_sizes = struct.unpack_from(f"<{chunk_count}I", blob, cursor)
     if any(size == 0 for size in chunk_sizes):
         raise CoreFormatError("Skinned resource contains an empty stream chunk")
+    cursor += chunk_count * 4
+    if stream_size == 0:
+        # Files without a CoreStream hold the chunks right here.
+        corestream_data, stream_offset = blob, cursor
+        stream_size = sum(chunk_sizes)
+        _require_range(
+            blob, cursor, stream_size, "Skinned resource inline chunks"
+        )
+        cursor += stream_size
     if sum(chunk_sizes) != stream_size:
         raise CoreFormatError(
             "Skinned resource chunk sizes do not equal owned stream size"
         )
-    cursor = _align(cursor + chunk_count * 4, 4)
+    cursor = _align(cursor, 4)
     records, cursor = _parse_records(blob, cursor)
     _require_range(blob, cursor, 8, "Skinned resource auxiliary descriptor")
     packed_resource_flags, auxiliary_offset = struct.unpack_from(

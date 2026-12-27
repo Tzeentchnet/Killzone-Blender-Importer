@@ -27,7 +27,6 @@ from io_scene_killzone.core.native_decal import (
 from io_scene_killzone.core.native_level import load_native_level
 from io_scene_killzone.native_level_io import (
     NativeLevelImportResult,
-    enable_bounded_native_material_previews,
     import_native_level_data,
 )
 
@@ -61,16 +60,6 @@ def _object_points(
         for obj in objects
         for corner in obj.bound_box
     ]
-
-
-def _point_span(points: Sequence[Vector]) -> float:
-    minimum = Vector(
-        tuple(min(point[axis] for point in points) for axis in range(3))
-    )
-    maximum = Vector(
-        tuple(max(point[axis] for point in points) for axis in range(3))
-    )
-    return max(maximum[axis] - minimum[axis] for axis in range(3))
 
 
 def _frame_camera(
@@ -239,7 +228,7 @@ def _report(
         for layer in material.layers
     )
     return {
-        "report_version": 6,
+        "report_version": 7,
         "level_path": level_path,
         "source_core_sha256": level.source_core_sha256,
         "source_corestream_sha256": level.source_corestream_sha256,
@@ -298,11 +287,11 @@ def _report(
             for material in level.materials
             for layer in material.layers
         ),
-        "selected_direct_textures": len(
-            level.material_plan.direct_texture_tokens
-        ),
-        "selected_instance_textures": len(
+        "visible_textures": len(
             level.material_plan.instance_texture_tokens
+        ),
+        "hidden_model_textures": len(
+            level.material_plan.direct_texture_tokens
         ),
         "physical_packets": level.physical_packet_count,
         "physical_triangles": level.physical_triangle_count,
@@ -314,29 +303,39 @@ def _report(
             for shape, count in level.packet_shapes
         ],
         "resource_roots": len(plan.roots),
-        "direct_world_roots": len(plan.direct_roots),
-        "direct_leaf_occurrences": len(plan.direct_occurrences),
-        "instance_leaf_occurrences": len(plan.instance_occurrences),
-        "static_instance_leaf_occurrences": sum(
-            occurrence.path == "instance"
-            for occurrence in plan.instance_occurrences
+        "visible_leaf_occurrences": dict(
+            sorted(
+                Counter(
+                    occurrence.path
+                    for occurrence in plan.instance_occurrences
+                ).items()
+            )
         ),
-        "collision_instance_leaf_occurrences": sum(
-            occurrence.path == "collision-instance"
-            for occurrence in plan.instance_occurrences
-        ),
-        "direct_packets": plan.direct_packet_count,
-        "direct_triangles": plan.direct_triangle_count,
-        "instance_packets": plan.instance_packet_count,
-        "instance_triangles": plan.instance_triangle_count,
-        "render_triangles": (
-            plan.direct_triangle_count + plan.instance_triangle_count
-        ),
+        "other_state_leaf_occurrences": len(plan.alternate_occurrences),
+        "roots_without_a_place": len(plan.unplaced_roots),
+        "visible_static_packets": plan.instance_packet_count,
+        "visible_static_triangles": plan.instance_triangle_count,
+        "visible_triangles": result.visible_triangle_count,
         "serialized_static_props": len(level.instances),
         "serialized_collision_mesh_props": len(
             level.collision_instances
         ),
         "serialized_animated_props": len(level.skinned_instances),
+        "placed_models": len(level.placed_models),
+        "placed_models_by_role": dict(
+            sorted(
+                Counter(
+                    placed.role
+                    for placed in level.placed_models
+                    if not placed.state
+                ).items()
+            )
+        ),
+        "grass_objects": len(level.grass),
+        "grass_clumps": sum(len(grass.clumps) for grass in level.grass),
+        "lights": len(level.zones.lights),
+        "light_areas": len(level.zones.light_zones),
+        "fog_areas": len(level.zones.render_zones),
         "blender_objects": len(result.objects),
         "blender_mesh_objects": len(result.objects),
         "blender_static_prop_owners": len(
@@ -345,9 +344,10 @@ def _report(
         "blender_collision_mesh_prop_owners": len(
             result.collision_instance_objects
         ),
-        "blender_animated_prop_owners": len(
-            result.animated_instance_objects
-        ),
+        "blender_placed_model_owners": len(result.placed_objects),
+        "blender_other_state_owners": len(result.state_objects),
+        "blender_owners_without_a_place": len(result.unplaced_objects),
+        "blender_grass_objects": len(result.grass_objects),
         "blender_unique_meshes": result.unique_mesh_count,
         "blender_native_materials": result.native_material_count,
         "blender_decoded_images": result.decoded_image_count,
@@ -390,7 +390,7 @@ def _report(
                 for resource in decal_library.resources
             ],
         },
-        "preview_hidden_enclosing_objects": [
+        "preview_hidden_sky_objects": [
             {
                 "name": obj.name,
                 "object_id": obj.get("killzone_leaf_object_id"),
@@ -419,7 +419,8 @@ def _texture_investigation(
     selected_tokens = set(
         level.material_plan.direct_texture_tokens
     ) | set(level.material_plan.instance_texture_tokens)
-    direct_materials = set(level.material_plan.direct_material_tokens)
+    # Models of other states, and those that no object of the level places.
+    hidden_model_materials = set(level.material_plan.direct_material_tokens)
     instance_materials = set(
         level.material_plan.instance_material_tokens
     )
@@ -456,7 +457,7 @@ def _texture_investigation(
         if texture.base_rgba is not None and image_names:
             resolution_status = "resolved-packed-image"
         elif texture.pixel_format_name == "GLOW_8":
-            resolution_status = "unresolved-dynamic-glow-palette"
+            resolution_status = "unresolved-glow-palette"
         elif texture.pixel_format_name == "INVALID_PIXELFORMAT":
             resolution_status = "invalid-empty-placeholder"
         elif texture.base_rgba is not None:
@@ -491,15 +492,23 @@ def _texture_investigation(
             blender_material["killzone_layers_json"]
         )
         material_paths = []
-        if native_material.object_id in direct_materials:
-            material_paths.append("direct")
+        if native_material.object_id in hidden_model_materials:
+            material_paths.append("hidden-model")
         if native_material.object_id in instance_materials:
-            material_paths.append("instance")
+            material_paths.append("visible")
         preview_mode = blender_material.get("killzone_preview_mode")
         preview_layer_index = int(
             blender_material.get("killzone_preview_layer_index", 0)
         )
         users = mesh_users.get(material_token, set())
+        skipped_layers = {
+            int(index): f"not-composed-{reason}"
+            for index, reason in json.loads(
+                blender_material.get(
+                    "killzone_preview_skipped_layers_json", "[]"
+                )
+            )
+        }
 
         for layer, document in zip(
             native_material.layers, layer_documents
@@ -531,13 +540,9 @@ def _texture_investigation(
             route_status = str(
                 document.get("coordinate_route_status", "missing")
             )
-            if (
-                preview_mode
-                == "two-layer-alphaadd-layerbumpdot3"
-                and layer.index in (0, 1)
-            ):
-                render_status = (
-                    "resolved-bounded-alphaadd-layerbumpdot3-composition"
+            if preview_mode == "composed-layers":
+                render_status = skipped_layers.get(
+                    layer.index, "composed-with-native-equations"
                 )
             elif (
                 preview_mode
@@ -586,22 +591,8 @@ def _texture_investigation(
                     reasons.append(
                         "native-material-composition-unreconstructed"
                     )
-                elif render_status == (
-                    "resolved-bounded-alphaadd-"
-                    "layerbumpdot3-composition"
-                ):
-                    reasons.extend(
-                        (
-                            "framebuffer-history-before-layer0-"
-                            "not-representable",
-                            "gs-byte-quantization-host-approximated",
-                        )
-                    )
-                    if layer.lighting_mode == 1:
-                        reasons.append(
-                            "complete-native-vu-lighting-before-layer0-"
-                            "host-approximated"
-                        )
+                elif render_status.startswith("not-composed-"):
+                    reasons.append(render_status)
                 elif render_status == (
                     "diagnostic-maskedwrite-alphaadd-cutout-preview"
                 ):
@@ -721,7 +712,8 @@ def _texture_investigation(
         "report_version": 1,
         "source_core_sha256": level.source_core_sha256,
         "scope": (
-            "default-LOD selected direct and instance material textures"
+            "textures of the visible models and of the hidden ones, "
+            "default LOD"
         ),
         "summary": {
             "selected_texture_count": len(entries),
@@ -789,23 +781,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     level_title = level_name.removeprefix("level.").replace(".", " ").upper()
     camera = _configure_scene(level_title)
 
-    direct_objects = tuple(
-        obj for obj in result.objects if obj.get("killzone_path") == "direct"
-    )
-    main_points = _object_points(direct_objects)
-    direct_span = _point_span(main_points)
-    preview_hidden = tuple(
-        obj
-        for obj in result.objects
-        if obj.get("killzone_path") == "instance"
-        and max(obj.dimensions) > direct_span * 2.0
-    )
+    # The sky surrounds the level, and would hide it from this far outside.
+    in_view = set(bpy.context.view_layer.objects)
+    visible = tuple(obj for obj in result.objects if obj in in_view)
+    sky = result.sky_collection
+    in_sky = set() if sky is None else set(sky.all_objects)
+    preview_hidden = tuple(obj for obj in visible if obj in in_sky)
     for obj in preview_hidden:
         obj.hide_render = True
         obj["killzone_preview_hidden"] = True
         obj["killzone_preview_hidden_reason"] = (
-            "Enclosing background mesh obscures diagnostic geometry"
+            "The sky hides the level from outside"
         )
+    main_points = _object_points(
+        tuple(obj for obj in visible if not obj.hide_render)
+    )
     _frame_camera(camera, main_points)
 
     label_material = _emission_material(
@@ -813,7 +803,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     _add_camera_text(
         camera,
-        f"{level_title} - COMPLETE STATIC RESOURCE GRAPH",
+        f"{level_title} - LEVEL AS IT STARTS",
         0.92,
         0.07,
         label_material,
@@ -821,9 +811,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     subtitle = _add_camera_text(
         camera,
         (
-            f"DIRECT WORLD {level.render_plan.direct_triangle_count:,} "
-            f"(ORANGE)  |  INSTANCED "
-            f"{level.render_plan.instance_triangle_count:,} (BLUE)"
+            f"{result.visible_triangle_count:,} TRIANGLES  |  "
+            f"{len(result.placed_objects):,} PLACED MODELS"
         ),
         0.66,
         0.045,
@@ -852,11 +841,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     scene.render.filepath = str(png_path)
     bpy.ops.render.render(write_still=True)
 
-    visible_objects = tuple(
-        obj for obj in result.objects if not obj.hide_render
-    )
-    all_points = _object_points(visible_objects)
-    _frame_camera(camera, all_points, direction=(0.35, -0.55, 2.4))
+    _frame_camera(camera, main_points, direction=(0.35, -0.55, 2.4))
     scene.render.filepath = str(overview_path)
     bpy.ops.render.render(write_still=True)
 
@@ -874,19 +859,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     report["overview_png"] = str(overview_path)
     if material_path is not None:
         subtitle.data.body = (
-            "BOUNDED ALPHAADD + LAYERBUMPDOT3; MASKEDWRITE FOLIAGE; "
-            "WRITE / V4-8 / COLOR-LAYER DIAGNOSTICS"
+            "NATIVE LAYERS COMPOSED IN ORDER; WITHOUT REFLECTIONS, FOG "
+            "AND GLOW"
         )
-        preview_counts = enable_bounded_native_material_previews(
-            (
-                material
-                for material in bpy.data.materials
-                if material.get("killzone_core_local_token")
-            ),
-            result.objects,
-            include_write=True,
-            include_color_diagnostics=True,
-        )
+        preview_counts = result.material_preview_counts
         scene.render.filepath = str(material_path)
         bpy.ops.render.render(write_still=True)
         report["material_png"] = str(material_path)

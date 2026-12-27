@@ -23,7 +23,7 @@ from .core.native_animation_resource import (
     sample_native_animation_pose,
 )
 from .core.native_skeleton import NativeSkeleton
-from .native_skinned_io import native_inverse_bind_matrix
+from .native_model_meshes import native_inverse_bind_matrix
 
 
 ANIMATION_WRITER_BULK = "BULK"

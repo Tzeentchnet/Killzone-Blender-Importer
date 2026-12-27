@@ -13,13 +13,15 @@ from .core.native_static_model import (
     load_native_static_model,
 )
 from .native_level_io import (
-    _build_resource_mesh,
-    _diagnostic_material,
-    _object_matrix,
     NativeMaterialPreviewOptions,
     create_native_materials,
     enable_bounded_native_material_previews,
     set_native_import_provenance,
+)
+from .native_model_meshes import (
+    build_static_mesh,
+    native_level_diagnostic_material,
+    native_object_matrix,
 )
 
 
@@ -86,7 +88,7 @@ def import_native_static_model_data(
         asset_path=model_path,
         source_path=source_path,
     )
-    fallback_material = _diagnostic_material()
+    fallback_material = native_level_diagnostic_material()
     resources_by_key = {node.key: node for node in model.resources}
     mesh_cache: dict[NativeObjectKey, bpy.types.Mesh] = {}
     mesh_objects: list[bpy.types.Object] = []
@@ -97,7 +99,7 @@ def import_native_static_model_data(
         node = resources_by_key[occurrence.leaf_key]
         mesh = mesh_cache.get(node.key)
         if mesh is None:
-            mesh, corrections = _build_resource_mesh(
+            mesh, corrections = build_static_mesh(
                 node,
                 materials_by_token,
                 fallback_material,
@@ -108,7 +110,7 @@ def import_native_static_model_data(
             f"Part {part_index:02d} 0x{node.object_id:08X}",
             mesh,
         )
-        obj.matrix_world = _object_matrix(occurrence.matrix)
+        obj.matrix_world = native_object_matrix(occurrence.matrix)
         obj["killzone_part_index"] = part_index
         obj["killzone_resource_token"] = f"0x{node.object_id:08X}"
         obj["killzone_model_kind"] = "static"
@@ -125,7 +127,7 @@ def import_native_static_model_data(
         mesh_objects,
         include_write=True,
         include_color_diagnostics=True,
-        artist_lightmap_layers=options.artist_lightmap_layers,
+        compose_layers=options.compose_layers,
         artist_fallback=options.artist_fallback,
     )
     root_collection["killzone_native_material_count"] = len(

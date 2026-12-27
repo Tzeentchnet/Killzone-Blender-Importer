@@ -33,7 +33,12 @@ from io_scene_killzone.core.native_static_model import (
 from io_scene_killzone.core.native_weapon_set import (
     discover_native_weapon_model_sets,
 )
-from tests.support import create_fixture_core
+from tests.support import (
+    create_fixture_core,
+    create_fixture_core_body,
+    create_fixture_menu_core,
+    create_fixture_section,
+)
 from tests.test_native_level import _make_packet
 from tests.test_native_skinned import (
     _make_regular_resource,
@@ -47,6 +52,8 @@ STATIC_MULTI = 0x2223
 LINK = 0x6601
 WORLD_MODEL = 0x6602
 FIRST_PERSON_MODEL = 0x6603
+FACE_MODEL = 0x6604
+FACE = 0x6605
 CORE_PATH = "localcache.ps2/lumps/allweapons.default.core"
 
 _STRINGS = (
@@ -58,6 +65,7 @@ _STRINGS = (
     "LinkedStaticMeshResource",
     "RegularSkinnedMeshResource",
     "MultiSkinnedMeshResource",
+    "SkinnedBlendShapeResource",
     "Child",
     "M82",
     "General.Name",
@@ -105,50 +113,30 @@ def _expanded_section(
     type_name: str,
     objects: tuple[tuple[int, bytes, int, int], ...],
 ) -> bytes:
-    directory = b"".join(
-        struct.pack("<8I", len(blob), token, 1, 2, 3, 4, offset, size)
-        for token, blob, offset, size in objects
-    )
-    return (
-        struct.pack(
-            "<5I",
-            0x1C + len(directory),
-            _STRINGS.index(type_name),
-            len(objects),
-            0,
-            0,
-        )
-        + struct.pack("<2I", 1, 1)
-        + directory
-        + bytes(4)
-        + b"".join(blob for _, blob, _, _ in objects)
-    )
+    return create_fixture_section(_STRINGS.index(type_name), objects)
 
 
 def _weapon_set_section(
     name: str, model_token: int, *, first_person: bool
 ) -> bytes:
-    properties = (
-        ("General.Name", 0x53545220, 0xFFFFFFFF, 0xFFFFFFFF),
-        ("General.Model", 0x434FD245, 0x40000004, 0x14),
-        ("General.First person", 0x424F4F4C, 0x10000001, 0x30),
-    )
-    blob = bytearray(0xA0)
-    struct.pack_into(
-        "<2I", blob, 0x10, _STRINGS.index(name), model_token
-    )
-    blob[0x30] = first_person
-    return (
-        struct.pack("<5I", 0x1C + 3 * 16 + 0x30, 0, 1, 8, 3)
-        + b"".join(
-            struct.pack("<4I", _STRINGS.index(value[0]), *value[1:])
-            for value in properties
-        )
-        + struct.pack("<2I", 1, 1)
-        + struct.pack("<I", len(blob))
-        + bytes(0x2C)
-        + bytes(0x20)
-        + bytes(blob)
+    return create_fixture_section(
+        _STRINGS.index("WeaponModelSetResource"),
+        (
+            (
+                0x7000 + model_token,
+                struct.pack(
+                    "<2I?3x", _STRINGS.index(name), model_token, first_person
+                ),
+                0,
+                0,
+            ),
+        ),
+        properties=(
+            (_STRINGS.index("General.Name"), 0x53545220, 0xFFFFFFFF),
+            (_STRINGS.index("General.Model"), 0x434FD245, 0x40000004),
+            (_STRINGS.index("General.First person"), 0x424F4F4C, 0x10000001),
+        ),
+        has_stream_group=True,
     )
 
 
@@ -157,8 +145,13 @@ def make_weapon_core(
     bone_scale: float = 1.0,
     bone_name: str = "Child",
     conflicting_copy: bool = False,
+    has_stream: bool = True,
+    has_face: bool = False,
 ) -> tuple[bytes, bytes]:
-    """Build a two-weapon Core with every leaf mesh serialized twice."""
+    """Build a two-weapon Core with every leaf mesh serialized twice.
+
+    Without a stream, the meshes hold what it has otherwise.
+    """
 
     skeleton = bytearray(_make_skeleton_blob())
     # The child's inverse-bind basis follows the 0x30 block offset, the 0x40
@@ -168,11 +161,16 @@ def make_weapon_core(
     material = bytes(0x18) + struct.pack("<2I", 0x12345678, 0)
     stream = bytearray(b"<CoreStreamData>" + bytes(0x30))
 
-    def own(payload: bytes) -> tuple[int, int]:
+    def mesh(
+        token: int, blob: bytes, payload: bytes
+    ) -> tuple[int, bytes, int, int]:
+        if not has_stream:
+            # Behind the number of chunks, and the size of the only one.
+            return token, blob[:0x48] + payload + blob[0x48:], 0, 0
         stream.extend(bytes((-len(stream)) & 0xF))
         offset = len(stream)
         stream.extend(payload)
-        return offset, len(payload)
+        return token, blob, offset, len(payload)
 
     static_blob, static_stream = _static_resource()
     skinned_blob, skinned_stream = _make_regular_resource()
@@ -191,19 +189,19 @@ def make_weapon_core(
         _expanded_section("Skeleton", ((SKELETON, bytes(skeleton), 0, 0),)),
         _expanded_section(
             "RegularStaticMeshResource",
-            ((STATIC_LEAF, static_blob, *own(static_stream)),),
+            (mesh(STATIC_LEAF, static_blob, static_stream),),
         ),
         _expanded_section(
             "RegularSkinnedMeshResource",
-            ((SKINNED_LEAF, skinned_blob, *own(skinned_stream)),),
+            (mesh(SKINNED_LEAF, skinned_blob, skinned_stream),),
         ),
         _expanded_section(
             "RegularStaticMeshResource",
-            ((STATIC_LEAF, static_blob, *own(bytes(repeated_stream))),),
+            (mesh(STATIC_LEAF, static_blob, bytes(repeated_stream)),),
         ),
         _expanded_section(
             "RegularSkinnedMeshResource",
-            ((SKINNED_LEAF, skinned_blob, *own(skinned_stream)),),
+            (mesh(SKINNED_LEAF, skinned_blob, skinned_stream),),
         ),
         _expanded_section(
             "MultiStaticMeshResource",
@@ -230,10 +228,26 @@ def make_weapon_core(
             ),
         ),
     )
-    body = b"".join(
-        section + bytes((-len(section)) & 3) for section in sections
+    if has_face:
+        face = bytes(0x24) + struct.pack("<2I", SKELETON, SKINNED_LEAF)
+        sections += (
+            _expanded_section(
+                "SkinnedBlendShapeResource",
+                # What follows are the expressions, which are not read.
+                ((FACE, face + bytes(range(1, 17)), 0, 0),),
+            ),
+            _expanded_section(
+                "MultiSkinnedMeshResource",
+                ((FACE_MODEL, _multi_skinned(FACE), 0, 0),),
+            ),
+        )
+    core = create_fixture_core(
+        _STRINGS,
+        variant=5 if has_stream else 1,
+        trailing_padding=8 if has_stream else 0,
+        body=create_fixture_core_body(*sections),
     )
-    return create_fixture_core(_STRINGS, body=body), bytes(stream)
+    return core, bytes(stream) if has_stream else b""
 
 
 def _reader(stream: bytes):
@@ -317,6 +331,36 @@ class WeaponModelTests(unittest.TestCase):
         )
         self.assertEqual(static.triangle_count, 2)
 
+    def _geometry(self, model) -> list[object]:
+        return [
+            (packet.vertices, packet.triangles)
+            for node in model.resources
+            if node.regular is not None
+            for packet in node.regular.packets
+        ]
+
+    def test_loads_meshes_from_a_file_without_a_stream(self) -> None:
+        for parse, token in (
+            (parse_native_static_model, STATIC_MULTI),
+            (parse_native_skinned_model, FIRST_PERSON_MODEL),
+        ):
+            with self.subTest(parse=parse.__name__):
+                usual = parse(*make_weapon_core(), root_token=token)
+                own = parse(
+                    *make_weapon_core(has_stream=False), root_token=token
+                )
+                self.assertGreater(own.triangle_count, 0)
+                self.assertEqual(self._geometry(own), self._geometry(usual))
+
+    def test_a_face_is_its_plain_mesh(self) -> None:
+        core, stream = make_weapon_core(has_face=True)
+        face = parse_native_skinned_model(core, stream, root_token=FACE_MODEL)
+        plain = parse_native_skinned_model(
+            core, stream, root_token=FIRST_PERSON_MODEL
+        )
+        self.assertEqual(face.selected_leaf_keys, plain.selected_leaf_keys)
+        self.assertEqual(face.triangle_count, plain.triangle_count)
+
     def test_loads_linked_static_weapon(self) -> None:
         core, stream = make_weapon_core()
         model = parse_native_skinned_model(
@@ -351,11 +395,13 @@ class WeaponModelTests(unittest.TestCase):
 
     def test_reads_weapon_names_and_skips_null_models(self) -> None:
         core, stream = make_weapon_core()
-        header, _ = parse_native_core_sections(core, len(stream))
+        header, sections = parse_native_core_sections(core, len(stream))
         self.assertEqual(
             [
                 (value.name, value.model_token, value.first_person)
-                for value in discover_native_weapon_model_sets(core, header)
+                for value in discover_native_weapon_model_sets(
+                    header, sections
+                )
             ],
             [
                 ("M82", WORLD_MODEL, False),
@@ -367,7 +413,9 @@ class WeaponModelTests(unittest.TestCase):
 class WeaponCatalogTests(unittest.TestCase):
     def _scan(self, core: bytes, stream: bytes):
         path = PurePosixPath(CORE_PATH)
-        payloads = {path: core, path.with_suffix(".corestream"): stream}
+        payloads = {path: core}
+        if stream:
+            payloads[path.with_suffix(".corestream")] = stream
         entries = tuple(
             SimpleNamespace(path=key, size=len(value))
             for key, value in payloads.items()
@@ -412,6 +460,32 @@ class WeaponCatalogTests(unittest.TestCase):
                 ),
                 ("static", STATIC_MULTI, "Allweapons Default (Static)"),
             },
+        )
+
+    def test_scan_lists_files_without_a_stream(self) -> None:
+        usual = self._scan(*make_weapon_core())
+        own = self._scan(*make_weapon_core(has_stream=False))
+        self.assertEqual(own.issues, ())
+        self.assertEqual(
+            [model.display_name for model in own.models],
+            [model.display_name for model in usual.models],
+        )
+        self.assertEqual(
+            {model.corestream_path for model in own.models}, {""}
+        )
+
+    def test_scan_lists_pictures_that_have_a_name(self) -> None:
+        catalog = self._scan(create_fixture_menu_core(), b"")
+        self.assertEqual(catalog.issues, ())
+        self.assertEqual(
+            [
+                (value.display_name, value.texture_name, value.texture_token)
+                for value in catalog.textures
+            ],
+            [
+                ("Allweapons Default: level_01", "level_01", 0x201),
+                ("Allweapons Default: level_02", "level_02", 0x204),
+            ],
         )
 
     def test_scan_reports_conflicting_copies(self) -> None:

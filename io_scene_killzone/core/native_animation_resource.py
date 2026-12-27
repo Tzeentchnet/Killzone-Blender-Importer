@@ -20,8 +20,8 @@ from .native_animation import (
     sample_track_scale,
     sample_track_translation,
 )
+from .native_core_sections import validate_native_corestream
 from .native_level import (
-    CORE_STREAM_MAGIC,
     NativeCoreObject,
     NativeCoreSection,
     NativeObjectKey,
@@ -356,7 +356,8 @@ def _parse_clip(
         )
     bone_map = _resolve_bone_map(bone_map_token, bone_maps)
 
-    if generic_flags == 0:
+    # Files without a CoreStream hold the clip here whatever the flag says.
+    if generic_flags == 0 and header.variant != 1:
         if len(obj.blob) != _CLIP_HEADER_SIZE:
             raise CoreFormatError(
                 "Streamed SkeletonAnimationResource has an inline tail"
@@ -430,21 +431,6 @@ def _parse_clip(
     )
 
 
-def _validate_corestream(corestream_data: bytes) -> None:
-    if len(corestream_data) < 0x40:
-        raise CoreFormatError(
-            "Native animation CoreStream header is truncated"
-        )
-    if corestream_data[: len(CORE_STREAM_MAGIC)] != CORE_STREAM_MAGIC:
-        raise CoreFormatError(
-            "Native animation CoreStream magic is invalid"
-        )
-    if any(corestream_data[len(CORE_STREAM_MAGIC) : 0x40]):
-        raise CoreFormatError(
-            "Native animation CoreStream reserved header bytes are non-zero"
-        )
-
-
 def discover_native_animation_clips(
     sections: tuple[NativeCoreSection, ...],
 ) -> tuple[NativeAnimationClipMetadata, ...]:
@@ -490,46 +476,10 @@ def parse_native_animation_library(
     header, sections = parse_native_core_sections(
         core_data, len(corestream_data)
     )
-    bone_map_objects = tuple(
-        obj
-        for section in sections
-        if section.type_name == "SkeletonAnimationBoneMap"
-        for obj in section.objects
-    )
-    clip_objects = tuple(
-        obj
-        for section in sections
-        if section.type_name == "SkeletonAnimationResource"
-        for obj in section.objects
-    )
-    if not bone_map_objects:
-        raise CoreFormatError(
-            "Native animation library has no SkeletonAnimationBoneMap "
-            "objects"
-        )
-    if not clip_objects:
-        raise CoreFormatError(
-            "Native animation library has no SkeletonAnimationResource "
-            "objects"
-        )
     if corestream_data:
-        _validate_corestream(corestream_data)
-    if any(obj.stream_size for obj in clip_objects) and not corestream_data:
-        raise CoreFormatError(
-            "Native animation library has streamed clips but no CoreStream"
-        )
-
-    bone_maps = tuple(
-        _parse_bone_map(obj, header) for obj in bone_map_objects
-    )
-    clips = tuple(
-        _parse_clip(
-            obj,
-            header,
-            bone_maps,
-            corestream_data,
-        )
-        for obj in clip_objects
+        validate_native_corestream(header, corestream_data)
+    bone_maps, clips = parse_native_animation_clips(
+        header, sections, corestream_data
     )
     return NativeAnimationLibrary(
         core_path=core_path,
@@ -541,6 +491,55 @@ def parse_native_animation_library(
         source_corestream_sha256=hashlib.sha256(
             corestream_data
         ).hexdigest(),
+    )
+
+
+def parse_native_animation_clips(
+    header: CoreHeader,
+    sections: tuple[NativeCoreSection, ...],
+    corestream_data: bytes,
+    *,
+    tokens: set[int] | None = None,
+) -> tuple[
+    tuple[NativeAnimationBoneMap, ...],
+    tuple[NativeAnimationClip, ...],
+]:
+    """Decode every clip of a Core, or only those named by ``tokens``."""
+
+    bone_map_objects = tuple(
+        obj
+        for section in sections
+        if section.type_name == "SkeletonAnimationBoneMap"
+        for obj in section.objects
+    )
+    clip_objects = tuple(
+        obj
+        for section in sections
+        if section.type_name == "SkeletonAnimationResource"
+        for obj in section.objects
+        if tokens is None or obj.object_id in tokens
+    )
+    if not bone_map_objects:
+        raise CoreFormatError(
+            "Native animation library has no SkeletonAnimationBoneMap "
+            "objects"
+        )
+    if not clip_objects:
+        raise CoreFormatError(
+            "Native animation library has no SkeletonAnimationResource "
+            "objects"
+        )
+    if any(obj.stream_size for obj in clip_objects) and not corestream_data:
+        raise CoreFormatError(
+            "Native animation library has streamed clips but no CoreStream"
+        )
+
+    bone_maps = tuple(
+        _parse_bone_map(obj, header) for obj in bone_map_objects
+    )
+    return bone_maps, tuple(
+        _parse_clip(obj, header, bone_maps, corestream_data)
+        for obj in clip_objects
     )
 
 

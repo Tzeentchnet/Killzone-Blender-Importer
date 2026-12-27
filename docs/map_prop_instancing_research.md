@@ -25,19 +25,20 @@ data; they are not part of this repository.
 ## Current implementation status
 
 The findings in this research snapshot have been implemented since Killzone
-Asset Tools 0.13.1 and still apply in 0.16.0. Map import emits direct-world roots and every authored
-`StaticMeshInstance` and `CollisionMeshInstance` visual occurrence, applies
-each serialized row-vector matrix once at the Blender boundary, and reuses
-immutable mesh datablocks without collapsing occurrence objects. Collision
-resource identities remain metadata; collision geometry is still unresolved.
+Asset Tools 0.13.1, except for the rule about direct-world roots, which was wrong
+(see the second correction below). Map import emits every authored
+`StaticMeshInstance` and `CollisionMeshInstance` visual occurrence and the models
+of all other placed objects, applies each serialized row-vector matrix once at the
+Blender boundary, and reuses immutable mesh datablocks without collapsing
+occurrence objects. Collision resource identities remain metadata; collision
+geometry is still unresolved.
 
 The maintained implementation summary is in
 [Architecture: Level graph](./architecture.md#92-level-graph), and current
 corpus/import behavior is in
 [Technical reference: Native level evidence](./technical-reference.md#native-level-evidence).
-The remaining placement work concerns animated skinned instances,
-proximity-parent composition, collision geometry, and runtime visibility/LOD
-systems.
+The remaining placement work concerns collision geometry and runtime
+visibility/LOD systems.
 
 ## Correction: collision-backed visual occurrences
 
@@ -54,7 +55,7 @@ finite affine matrices and uniquely resolve both references. The importer now:
 - expands and places every non-null `StaticMeshInstance` visual reference;
 - expands and places every `CollisionMeshInstance.General.MeshResource`
   reference;
-- excludes targets of both classes from the implicit direct-world roots; and
+- does not import the targets of either class a second time; and
 - preserves the collision resource identity as metadata without claiming that
   collision geometry itself has been reconstructed.
 
@@ -62,6 +63,21 @@ This is the root cause for the reported HQ Grounds definitions
 `0x00546F8C`, `0x00553EDA`, and `0x00553FD4` appearing once at the origin.
 They have 19, 30, and 9 collision-mesh placements respectively. Their visual
 resources were previously mistaken for unreferenced direct-world roots.
+
+## Correction: there is no direct-world geometry
+
+This investigation also concluded that a graph root that no instance references is
+level geometry at identity. That is wrong. Of the 753 roots in question,
+595 are models of other placed objects, such as pickups, destructible objects, and
+switches. Another 137 are models of their other states, and 10 are grass. The last 11
+are not used by any object. In 0.16.0 and older, all of these appeared at
+the origin, or not at all.
+
+These objects have a matrix of their own, and name the model directly or through a
+resource. The list of types and fields is in
+[Technical reference: Placement](./technical-reference.md#placement). The 742 models
+now stand at the place of their object, and the last 11 are kept apart. The sections
+below are corrected where they said otherwise.
 
 ## Evidence labels
 
@@ -201,16 +217,12 @@ custom properties before changing parsing.
 
 ### 4. Object origin was mistaken for geometry location — verified
 
-Identity placement is legal and has two distinct meanings:
+Identity placement is legal: both a `StaticMeshInstance` and a
+`CollisionMeshInstance` can serialize an identity matrix.
 
-- an explicit `StaticMeshInstance` can serialize an identity matrix;
-- an explicit `CollisionMeshInstance` can serialize an identity matrix; and
-- a resource graph root referenced by neither visual occurrence class is an
-  implicit direct-world occurrence at identity.
-
-Direct-world vertices are already decoded in level/world coordinates. Their
-Blender object origin can be `(0, 0, 0)` while their bounds are hundreds of
-units away. Existing Mountain Pass output contains 230 instance leaf objects
+The vertices of such a mesh are already in level/world coordinates. Its Blender
+object origin can be `(0, 0, 0)` while its bounds are hundreds of units away.
+Existing Mountain Pass output contains 230 instance leaf objects
 at an identity object matrix, but inspected bounds include centers such as
 approximately `(124.74, 219.54, 68.08)` and
 `(457.78, 172.26, 54.82)`. Do not invent a translation from a mesh centroid.
@@ -226,10 +238,10 @@ placement.
 
 ### 6. Unsupported prop-like classes are omissions, not collapsed instances
 
-`SimpleAnimatingSkinnedMeshInstance` objects are currently metadata-only
-Empties. Physics objects, destructibles, pickups, particles, and other
-gameplay objects can also look like “props” but have different schemas.
-Their absence does not justify coercing them into `StaticMeshInstance`.
+This was the case at the time of this investigation, for animated, destructible, and
+physics objects, pickups, and others. They have different schemas, so they must not
+be coerced into `StaticMeshInstance`. The importer now reads the matrix and the model
+of each type by the names of their fields. Particles are still not imported.
 
 ## End-to-end native map trace
 
@@ -245,12 +257,13 @@ KZ_OT_import_map.execute
        -> parse_native_level_sections
        -> parse_native_static_resources
        -> parse_native_level_instances
+       -> parse_native_placed_models, parse_native_grass, parse_native_zones
        -> build_static_render_plan
        -> selected material/texture parsing
   -> native_level_io.import_native_level_data
        -> one cached Mesh per regular resource directory key
        -> one Blender occurrence owner per serialized instance
-       -> one direct-world object per selected direct leaf
+       -> one collection for each kind of placed object
 ```
 
 Important implementation locations are:
@@ -259,14 +272,16 @@ Important implementation locations are:
 |---|---|---|
 | `io_scene_killzone\operators.py` | `KZ_OT_import_map` | Select the map workflow, not model preview |
 | `io_scene_killzone\core\core_format.py` | `parse_core_header` | Core magic, variant, string table, padding |
-| `io_scene_killzone\core\native_level.py` | `parse_native_core_sections` | Expanded/compact/BoneMap section discovery |
-| same | `parse_native_static_resources` | Regular/Multi/LOD definition graph |
+| `io_scene_killzone\core\native_core_sections.py` | `parse_native_core_sections` | Expanded/compact/BoneMap section discovery, fields by name |
+| `io_scene_killzone\core\native_level.py` | `parse_native_static_resources` | Regular/Multi/LOD definition graph |
 | same | `parse_native_level_instances` | Static and simple-skinned occurrence records |
-| same | `build_static_render_plan` | Direct roots plus every explicit occurrence |
+| same | `build_static_render_plan` | Every occurrence, other states and unplaced roots apart |
+| `io_scene_killzone\core\native_placement.py` | `parse_native_placed_models` | All other types that place a model |
 | `io_scene_killzone\core\native_static_geometry.py` | `parse_regular_static_resource` | Resource stream ownership, chunks, packets, vertex decode |
-| `io_scene_killzone\native_level_io.py` | `_object_matrix` | Row-vector to Blender-column conversion |
-| same | `_build_resource_mesh` | One leaf mesh with per-face material binding |
-| same | `import_native_level_data` | Collections, objects, shared meshes, owner/child transforms |
+| `io_scene_killzone\native_model_meshes.py` | `native_object_matrix` | Row-vector to Blender-column conversion |
+| same | `build_static_mesh`, `build_skinned_mesh` | One leaf mesh with per-face material binding |
+| `io_scene_killzone\native_level_objects.py` | `NativeLevelObjects` | Collections, objects, shared meshes, owner/child transforms |
+| `io_scene_killzone\native_level_io.py` | `import_native_level_data` | The whole import, with materials |
 | `io_scene_killzone\core\native_static_model.py` | `parse_native_static_model` | Definition-only model preview |
 | `io_scene_killzone\native_static_io.py` | `import_native_static_model_data` | Identity-placed standalone definition |
 
@@ -545,7 +560,8 @@ All 656 retail simple-skinned records are exactly `0x70` bytes:
 
 Do not share a byte-for-byte “instance header” parser: the first two static
 and simple-skinned fields are reversed. All default-animation references
-resolve. Of 656 records, 132 have a typed proximity-parent reference.
+resolve. Of 656 records, 132 have a typed proximity-parent reference. The matrix is
+then relative to that object.
 
 No serialized `SkinnedMeshInstance` or `MultiStaticMeshInstance` occurs in
 the validated 612-Core non-mission-script corpus. Runtime class registration
@@ -628,43 +644,36 @@ is not a model-import basis.
 - Zone membership is a typed membership/reference relation, not transform
   parenting. An instance translation can lie outside a Zone while its
   transformed bounds overlap the Zone.
-- The 132 proximity-parented simple-skinned records remain unresolved:
-  static evidence does not establish whether their stored child matrix is
-  parent-local or already world-space. Preserve both values and do not create
-  a Blender parent until a runtime composition trace establishes order.
+- The 132 proximity-parented simple-skinned records are stored relative to their
+  parent, like every object with a `General.Parent`: apply the object's matrix, then
+  the parent's. The importer does so once, keeps the token, and creates no Blender
+  parent.
 - Core sections, stream chunks, Multi wrappers, and LOD wrappers do not add a
   hidden parent transform.
 
 ## Correct render and Blender object model
 
-### Direct and explicit paths
+### Occurrences
 
 Build incoming wrapper-edge counts over exact resource directory keys. A
 resource with no incoming edge is a graph root.
 
 ```python
-for instance in static_instances + collision_mesh_instances:
-    if instance.resource is not null:
-        for leaf in expand(instance.resource, multi="all", lod=0):
+for placed in static_instances + collision_mesh_instances + other_placed_objects:
+    if placed.model is not null:
+        for leaf in expand(placed.model, multi="all", lod=0):
             emit_occurrence(
                 leaf=leaf,
-                occurrence_key=instance.directory_key,
-                matrix=instance.matrix,
-                path=instance.occurrence_path,
+                occurrence_key=placed.directory_key,
+                matrix=placed.matrix,
+                path=placed.occurrence_path,
             )
 
-for root in graph_roots:
-    if root is not directly targeted by either occurrence class:
-        for leaf in expand(root, multi="all", lod=0):
-            emit_occurrence(
-                leaf=leaf,
-                occurrence_key=None,
-                matrix=identity,
-                path="direct",
-            )
+unplaced = [root for root in graph_roots if no object names it]
 ```
 
-Do not require either visual target to be a root. Conversely, do not import
+Keep the unplaced ones apart, as nothing says where they belong. Do not require a
+target to be a root. Conversely, do not import
 every regular leaf independently: that duplicates wrapper children and
 alternate LODs. The collision resource referenced by a
 `CollisionMeshInstance` is separate from its visible `MeshResource`; retaining
@@ -682,13 +691,13 @@ Across all 47 levels:
 | Roots referenced by collision-mesh instances | 1,985 |
 | Non-root static/collision visual targets | 2 / 3 |
 | Visual targets shared by both classes | 0 |
-| Direct-world roots | 753 |
-| Direct LOD0 leaf occurrences | 813 |
+| Other roots, of which 11 have no place | 753 |
 | Static-instance LOD0 leaf occurrences | 22,109 |
 | Collision-mesh-instance LOD0 leaf occurrences | 15,928 |
-| Direct triangle occurrences | 291,081 |
+| LOD0 leaf occurrences of other placed objects | 2,319 |
 | Static-instance triangle occurrences | 2,326,919 |
 | Collision-mesh-instance triangle occurrences | 7,259,592 |
+| Triangle occurrences of other placed objects | 566,484 |
 
 The earlier direct-root attribution for SDDocking resources `0x061005A8` and
 `0x0615026C` was incorrect. They are not reachable from a
@@ -701,13 +710,11 @@ Use:
 
 - one reusable `bpy.types.Mesh` per exact regular-resource directory key;
 - one distinct Blender object/owner per explicit instance directory key;
-- one identity direct-world object per selected direct occurrence;
 - an ordinary mesh object when one instance expands to one leaf;
 - one owner Empty plus identity-local mesh children when an instance expands
   to multiple leaves;
 - an Empty for a null-resource instance;
-- metadata-only Empties for simple-skinned occurrences until their geometry,
-  animation, and parent composition are connected.
+- the mesh of an animated object in the pose in which the game starts it.
 
 For every Multi owner:
 
@@ -734,8 +741,8 @@ Shared mesh data is not collapsed placement:
   so sharing the exact leaf mesh and its material slots is appropriate.
 - Current import selects LOD child zero. It preserves parsed thresholds but
   does not perform runtime camera-dependent LOD selection.
-- Maximum-visible-distance fields, Zone/Portal visibility, runtime culling,
-  and material mutation are not reconstructed. Current Blender visibility is
+- The maximum visible distance is stored on each mesh. It, Zone/Portal
+  visibility, runtime culling, and material mutation have no effect in Blender. Current Blender visibility is
   therefore an import policy, not retail culling behavior.
 - These limitations can show too much geometry; they do not turn 18 authored
   records into one occurrence.
@@ -794,11 +801,11 @@ directory keys are distinct.
 
 The same input intentionally produces different plans depending on API:
 
-| API | Direct leaves | Instance leaves | Placement result |
+| API | Leaves at identity | Instance leaves | Placement result |
 |---|---:|---:|---|
 | `load_native_static_model(..., root_token=0x060E4FAA)` | 1 | 0 | One definition at identity |
-| `load_native_level(...)` | 57 | 46 total | Complete map graph |
-| Filtered map occurrences for `0x060E4FAA` | 0 direct | 18 | 18 authored placements |
+| `load_native_level(...)` | 0 | 46 of static instances, 61 of collision meshes, 21 of other objects | Complete map graph |
+| Filtered map occurrences for `0x060E4FAA` | 0 | 18 | 18 authored placements |
 
 ## Verified facts, strong inferences, and unknowns
 
@@ -816,7 +823,8 @@ The same input intentionally produces different plans depending on API:
   footer domains.
 - Multi-all and LOD0 graph expansion required for a non-duplicated default
   import.
-- Direct-world roots are required in addition to explicit instances.
+- Every visible model is placed by an object with a matrix; there are no direct-world
+  roots.
 - `0x060E4FAA` has 18 authored placements and one reusable definition.
 - Current map importer creates all 18 focused owners with one shared mesh and
   correct non-origin matrices.
@@ -839,18 +847,14 @@ The same input intentionally produces different plans depending on API:
 - Exact semantic name of the section header's inheritance-like word and some
   property descriptor fields.
 - Runtime LOD metric and its physical units.
-- Full maximum-distance, Zone/Portal/PVS, and runtime visibility behavior.
-- Whether a proximity-parented simple-skinned matrix is local or world-space,
-  and the parent composition order.
-- Complete placement behavior of other gameplay “prop-like” classes.
+- Full Zone/Portal/PVS and runtime visibility behavior.
 - Retail variants outside the validated NTSC-U build and known beta layout.
 - Safe native serialization/export.
 
 ## Implementation contract and remaining work
 
-The static **map** path, as of 0.13.1 and later, follows the complete direct, static,
-and collision-backed visual model. P0-P4 below are implemented regression
-contracts rather than pending work. P5 remains evidence-gated future work.
+P0-P4 below are implemented regression contracts rather than pending work. Of P5,
+points 1 and 3 are done as well.
 
 ### P0 — make the workflow unambiguous
 
@@ -883,11 +887,10 @@ owners, and one mesh datablock.
 2. Expand all Multi children and only LOD child zero for the default import.
 3. Allow an instance to start at any resolved node, including the two known
    child targets.
-4. Emit once for every static or collision-mesh instance record and every
-   selected visual graph path; never deduplicate by resource token, name, or
-   leaf mesh.
-5. Emit graph roots targeted by neither occurrence class at identity and do
-   not independently emit every stored regular leaf.
+4. Emit once for every placed object and every selected visual graph path; never
+   deduplicate by resource token, name, or leaf mesh.
+5. Keep graph roots that no object names apart, and do not independently emit
+   every stored regular leaf.
 
 ### P3 — centralize transform conversion
 
@@ -898,8 +901,7 @@ owners, and one mesh datablock.
    decision requires a display basis.
 4. Apply an instance matrix once at the occurrence owner. Keep Multi children
    identity-local.
-5. Do not create Blender parent relationships from Zone membership or
-   unresolved proximity references.
+5. Do not create Blender parent relationships from Zone membership.
 
 ### P4 — preserve sharing and binding
 
@@ -907,13 +909,12 @@ owners, and one mesh datablock.
 2. Create one object/owner per authored occurrence.
 3. Bind materials per mesh record/face. Do not invent instance material
    overrides.
-4. Keep explicit identity instances distinguishable from implicit direct
-   roots in names and custom properties.
+4. Keep explicit identity instances distinguishable from unplaced models in
+   custom properties.
 
 ### P5 — add later systems without changing the static contract
 
-1. Connect simple-skinned instances to the standalone skinned model and
-   animation graph only after parent composition is proven.
+1. Connect simple-skinned instances to the skinned model and animation graph.
 2. Preserve LOD thresholds and maximum-distance/visibility metadata before
    attempting live Blender culling.
 3. Add other gameplay classes under their own schemas, not under a generic
@@ -938,8 +939,9 @@ owners, and one mesh datablock.
 | Nested/shared wrappers | every legal path emits an occurrence; one leaf mesh remains shared |
 | LOD wrapper | child zero only; alternate children do not overlap |
 | Child target | instance expansion succeeds without requiring a graph root |
-| Explicit identity vs direct root | two distinct occurrence kinds remain distinguishable |
-| Collision visual target | authored matrix used and target omitted from direct roots |
+| Explicit identity vs unplaced root | two distinct occurrence kinds remain distinguishable |
+| Collision visual target | authored matrix used and target not listed as unplaced |
+| Other placed object | model found through its resource; other states kept apart |
 | Null resource | one owner Empty, no mesh child |
 | Cycle | recursion-stack validation rejects it |
 
@@ -951,12 +953,11 @@ python -m unittest `
   tests.test_native_level.NativeLevelInstanceTests
 ```
 
-On the research snapshot this ran five tests successfully. At 0.16.0 it runs
-seven.
+On the research snapshot this ran five tests successfully. It now runs nine.
 
 Existing Blender smoke coverage validates matrix transpose, owner/child
-composition, duplicate names, shared mesh identity, direct-root distinction,
-null resources, and simple-skinned metadata:
+composition, duplicate names, shared mesh identity, unplaced models, null
+resources, placed objects, and grass:
 
 ```powershell
 & 'D:\Blender Foundation\Blender 5.2\blender.exe' `
@@ -975,7 +976,7 @@ The Hakha hashed fixture must assert:
 46 selected instance leaf occurrences
 61 serialized collision-mesh instances
 61 selected collision-mesh leaf occurrences
-12 selected direct leaf occurrences
+28 other placed objects with 21 static leaf occurrences
 18 records targeting 0x060E4FAA
 18 distinct focused instance keys/object IDs/matrices
 0 focused translations at origin
@@ -990,10 +991,11 @@ Additional regression expectations:
 
 | Fixture/corpus | Expected |
 |---|---|
-| Street2 | 71 static leaves, 237 collision leaves, 7 direct leaves; 60,477, 116,298, and 3,561 triangles respectively |
-| Mountain Pass | 675 static leaves, 212 collision leaves, 20 direct leaves; 99,545, 106,666, and 7,878 triangles respectively |
-| Full 47 levels | 21,762 static records, 11,970 collision records, 22,109 static leaves, 15,928 collision leaves, 813 direct leaves |
-| Full 47 levels | 2,326,919 static, 7,259,592 collision, and 291,081 direct triangle occurrences |
+| Street2 | 71 static leaves, 237 collision leaves, 8 leaves of other objects; 60,477, 116,298, and 3,603 triangles respectively |
+| Mountain Pass | 675 static leaves, 212 collision leaves, 83 leaves of other objects; 99,545, 106,666, and 21,531 triangles respectively |
+| Full 47 levels | 21,762 static records, 11,970 collision records, 3,307 other placed objects; 22,109, 15,928, and 2,319 static leaves respectively |
+| Full 47 levels | 2,326,919 static, 7,259,592 collision, and 566,484 other triangle occurrences |
+| Full 47 levels | 11 models without a place, in 6 levels |
 | Mall and Docks1 | both legal non-root instance targets imported |
 | Full corpus | one null static reference preserved |
 | HQ Grounds collision visuals | `0x00546F8C`, `0x00553EDA`, and `0x00553FD4` have 19, 30, and 9 transformed owners |
@@ -1090,8 +1092,6 @@ killzone_object_id
 killzone_instance_section_offset
 killzone_instance_object_index
 killzone_resource_token
-killzone_resource_section_offset
-killzone_resource_object_index
 killzone_source_matrix_f32
 killzone_source_matrix_f32_hex
 killzone_occurrence_kind
@@ -1108,7 +1108,9 @@ killzone_collision_mesh_prop_count
 killzone_collision_mesh_instance_owner_count
 killzone_animated_prop_count
 killzone_null_static_prop_count
-killzone_direct_root_count
+killzone_placed_model_count
+killzone_other_state_count
+killzone_unplaced_root_count
 killzone_unique_leaf_mesh_count
 ```
 

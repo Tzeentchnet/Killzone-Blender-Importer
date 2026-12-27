@@ -4,17 +4,18 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import math
 from pathlib import Path
 import struct
 
-from .archive_source import KillzoneArchiveSource
 from .core_format import CoreHeader
 from .errors import CoreFormatError
+from .native_character import discover_native_characters
+from .native_core_files import read_native_core_files
+from .native_core_sections import validate_native_corestream
 from .native_level import (
-    CORE_STREAM_MAGIC,
     NativeCoreObject,
     NativeCoreSection,
     NativeObjectKey,
@@ -117,6 +118,9 @@ class NativeSkinnedModel:
     source_core_sha256: str
     source_corestream_sha256: str
     linked_parts: tuple[NativeLinkedStaticPart, ...] = ()
+    # The leaves and linked parts that are a character's head, which the game
+    # keeps as a model of its own.
+    head_leaf_keys: tuple[NativeObjectKey, ...] = ()
 
 
 def _require_range(data: bytes, offset: int, size: int, label: str) -> None:
@@ -229,7 +233,11 @@ def _select_leaves(
     root: NativeSkinnedResourceNode,
     resources: tuple[NativeSkinnedResourceNode, ...],
 ) -> tuple[tuple[NativeObjectKey, ...], tuple[NativeObjectKey, ...], int]:
-    """Return the regular leaves, linked-static leaves, and Skeleton token."""
+    """Return the regular leaves, linked-static leaves, and Skeleton token.
+
+    The whole model hangs on the outermost Skeleton. Parts can name another
+    one: a character's head and body, which were made separately, do.
+    """
 
     nodes_by_key = {node.key: node for node in resources}
     selected: list[NativeObjectKey] = []
@@ -244,15 +252,7 @@ def _select_leaves(
         if key in active:
             raise CoreFormatError("Skinned resource graph contains a cycle")
         node = nodes_by_key[key]
-        skeleton_id = node.skeleton_id or inherited_skeleton
-        if (
-            inherited_skeleton
-            and node.skeleton_id
-            and node.skeleton_id != inherited_skeleton
-        ):
-            raise CoreFormatError(
-                "Selected skinned graph contains conflicting Skeletons"
-            )
+        skeleton_id = inherited_skeleton or node.skeleton_id
         if node.kind == "linked-static":
             linked.append(key)
             selected_skeletons.add(skeleton_id)
@@ -265,11 +265,6 @@ def _select_leaves(
             selected.append(key)
             selected_skeletons.add(skeleton_id)
             return
-        if node.kind not in ("multi", "lod"):
-            raise CoreFormatError(
-                f"Selected skinned graph reaches unsupported "
-                f"{node.kind}"
-            )
         next_active = active | {key}
         child_keys = (
             node.child_keys[:1]
@@ -287,7 +282,7 @@ def _select_leaves(
     return tuple(selected), tuple(linked), next(iter(selected_skeletons))
 
 
-def _parse_skinned_resource_graph(
+def parse_native_skinned_resources(
     objects: tuple[NativeCoreObject, ...],
 ) -> tuple[
     tuple[NativeSkinnedResourceNode, ...],
@@ -360,14 +355,20 @@ def _parse_skinned_resource_graph(
                 )
             )
         else:
+            # A face that can change its expression. The shapes are not read,
+            # only the plain mesh that the face names as its fallback.
+            _require_range(obj.blob, 0x24, 8, "Face resource")
+            skeleton_id, plain_token = struct.unpack_from(
+                "<2I", obj.blob, 0x24
+            )
             preliminary.append(
                 NativeSkinnedResourceNode(
                     key=obj.key,
                     object_id=obj.object_id,
-                    kind=obj.type_name,
-                    skeleton_id=0,
+                    kind="face",
+                    skeleton_id=skeleton_id,
                     child_keys=(),
-                    child_tokens=(),
+                    child_tokens=(plain_token,),
                     lod_thresholds=(),
                     regular=None,
                 )
@@ -411,10 +412,34 @@ def discover_native_skinned_model_roots(
     return _discover_roots(objects)
 
 
+def describe_native_skinned_root(
+    node: NativeSkinnedResourceNode,
+    resources: tuple[NativeSkinnedResourceNode, ...],
+) -> NativeSkinnedModelRoot:
+    """Say what a resource of the graph draws at its first level of detail."""
+
+    selected_leaf_keys, linked_keys, skeleton_token = _select_leaves(
+        node, resources
+    )
+    return NativeSkinnedModelRoot(
+        key=node.key,
+        object_id=node.object_id,
+        kind=node.kind,
+        skeleton_token=skeleton_token,
+        selected_leaf_keys=selected_leaf_keys,
+        linked_keys=linked_keys,
+        linked_static_tokens=tuple(
+            item.link.static_token
+            for item in resources
+            if item.link is not None and item.key in linked_keys
+        ),
+    )
+
+
 def _discover_roots(
     objects: tuple[NativeCoreObject, ...],
 ) -> tuple[NativeSkinnedModelRoot, ...]:
-    resources, _ = _parse_skinned_resource_graph(objects)
+    resources, _ = parse_native_skinned_resources(objects)
     incoming = {
         child_key
         for node in resources
@@ -426,33 +451,15 @@ def _discover_roots(
         if root.kind not in ("regular", "multi", "lod"):
             continue
         try:
-            selected_leaf_keys, linked_keys, skeleton_token = _select_leaves(
-                root,
-                resources,
-            )
+            info = describe_native_skinned_root(root, resources)
         except CoreFormatError:
             continue
         skeleton_count = sum(
-            obj.type_name == "Skeleton" and obj.object_id == skeleton_token
+            obj.type_name == "Skeleton" and obj.object_id == info.skeleton_token
             for obj in objects
         )
-        if skeleton_count != 1:
-            continue
-        discovered.append(
-            NativeSkinnedModelRoot(
-                key=root.key,
-                object_id=root.object_id,
-                kind=root.kind,
-                skeleton_token=skeleton_token,
-                selected_leaf_keys=selected_leaf_keys,
-                linked_keys=linked_keys,
-                linked_static_tokens=tuple(
-                    node.link.static_token
-                    for node in resources
-                    if node.link is not None and node.key in linked_keys
-                ),
-            )
-        )
+        if skeleton_count == 1:
+            discovered.append(info)
     token_counts = Counter(root.object_id for root in discovered)
     return tuple(
         root for root in discovered if token_counts[root.object_id] == 1
@@ -507,30 +514,103 @@ def _load_linked_parts(
     return tuple(parts)
 
 
+def decode_native_skinned_root(
+    root: NativeSkinnedModelRoot,
+    resources: tuple[NativeSkinnedResourceNode, ...],
+    objects_by_key: dict[NativeObjectKey, NativeCoreObject],
+    objects: tuple[NativeCoreObject, ...],
+    corestream_data: bytes,
+    header: CoreHeader,
+) -> tuple[
+    NativeSkeleton,
+    tuple[NativeSkinnedResourceNode, ...],
+    tuple[NativeLinkedStaticPart, ...],
+]:
+    """Decode a root's Skeleton, and the meshes that it selects.
+
+    ``resources`` and ``objects_by_key`` describe the whole graph. In the
+    returned graph, only the selected leaves have a decoded mesh.
+    """
+
+    def skeleton_of(token: int) -> NativeSkeleton:
+        matches = tuple(
+            obj
+            for obj in objects
+            if obj.type_name == "Skeleton" and obj.object_id == token
+        )
+        if len(matches) != 1:
+            raise CoreFormatError(
+                f"Skeleton token 0x{token:08X} resolves to "
+                f"{len(matches)} objects"
+            )
+        return parse_native_skeleton(
+            matches[0].blob,
+            object_id=token,
+            core_string_count=len(header.strings),
+        )
+
+    skeleton = skeleton_of(root.skeleton_token)
+    # Vertices name bones by number, so every part needs the same bones.
+    bones = [(bone.name, bone.parent_index) for bone in skeleton.bones]
+    drawn = {*root.selected_leaf_keys, *root.linked_keys}
+    for token in {
+        node.skeleton_id for node in resources if node.key in drawn
+    } - {0, root.skeleton_token}:
+        if bones != [
+            (bone.name, bone.parent_index)
+            for bone in skeleton_of(token).bones
+        ]:
+            raise CoreFormatError(
+                f"Skinned model 0x{root.object_id:08X} has parts for "
+                "Skeletons with different bones"
+            )
+
+    def decode(node: NativeSkinnedResourceNode) -> NativeSkinnedResourceNode:
+        if node.key not in root.selected_leaf_keys:
+            return node
+        obj = objects_by_key[node.key]
+        return replace(
+            node,
+            regular=parse_regular_skinned_resource(
+                obj.blob,
+                corestream_data,
+                object_id=obj.object_id,
+                stream_offset=obj.stream_offset,
+                stream_size=obj.stream_size,
+                skeleton_bone_count=skeleton.bone_count,
+            ),
+        )
+
+    return (
+        skeleton,
+        tuple(decode(node) for node in resources),
+        _load_linked_parts(
+            tuple(node for node in resources if node.key in root.linked_keys),
+            objects,
+            corestream_data,
+            header,
+            skeleton,
+        ),
+    )
+
+
 def parse_native_skinned_model(
     core_data: bytes,
     corestream_data: bytes,
     *,
     root_token: int | None = None,
+    glow_palette: bytes = b"",
 ) -> NativeSkinnedModel:
-    if len(corestream_data) < 0x40:
-        raise CoreFormatError("Native model CoreStream header is truncated")
-    if corestream_data[: len(CORE_STREAM_MAGIC)] != CORE_STREAM_MAGIC:
-        raise CoreFormatError("Native model CoreStream magic is invalid")
-    if any(corestream_data[len(CORE_STREAM_MAGIC) : 0x40]):
-        raise CoreFormatError(
-            "Native model CoreStream reserved header bytes are non-zero"
-        )
-
     header, sections = parse_native_core_sections(
         core_data, len(corestream_data)
     )
+    validate_native_corestream(header, corestream_data)
     objects = tuple(obj for section in sections for obj in section.objects)
     mesh_objects = collapse_equivalent_mesh_resources(
         objects,
         lambda offset, size: corestream_data[offset : offset + size],
     )
-    resolved, objects_by_key = _parse_skinned_resource_graph(mesh_objects)
+    resolved, objects_by_key = parse_native_skinned_resources(mesh_objects)
     if not resolved:
         raise CoreFormatError("Native model has no supported skinned resources")
     roots = _discover_roots(mesh_objects)
@@ -554,68 +634,40 @@ def parse_native_skinned_model(
                 f"{len(matches)} graph roots"
             )
         root_info = matches[0]
-    root = next(node for node in resolved if node.key == root_info.key)
-    selected_leaf_keys = root_info.selected_leaf_keys
-    skeleton_token = root_info.skeleton_token
-    skeleton_matches = tuple(
-        obj
-        for obj in objects
-        if obj.type_name == "Skeleton" and obj.object_id == skeleton_token
+    # The head has a Skeleton of its own with the same bones, and those that it
+    # uses rest at the same places.
+    head_leaf_keys: tuple[NativeObjectKey, ...] = ()
+    head_tokens = {
+        character.head_token
+        for character in discover_native_characters(header, sections)
+        if character.model_token == root_info.object_id
+    }
+    if len(head_tokens) == 1:
+        for head in roots:
+            if head.object_id in head_tokens:
+                head_leaf_keys = head.selected_leaf_keys + head.linked_keys
+                root_info = replace(
+                    root_info,
+                    selected_leaf_keys=(
+                        root_info.selected_leaf_keys + head.selected_leaf_keys
+                    ),
+                    linked_keys=root_info.linked_keys + head.linked_keys,
+                )
+    skeleton, resource_tuple, linked_parts = decode_native_skinned_root(
+        root_info,
+        resolved,
+        objects_by_key,
+        mesh_objects,
+        corestream_data,
+        header,
     )
-    if len(skeleton_matches) != 1:
-        raise CoreFormatError(
-            f"Skeleton token 0x{skeleton_token:08X} resolves to "
-            f"{len(skeleton_matches)} objects"
-        )
-    skeleton_object = skeleton_matches[0]
-    skeleton = parse_native_skeleton(
-        skeleton_object.blob,
-        object_id=skeleton_object.object_id,
-        core_string_count=len(header.strings),
-    )
-
-    selected_key_set = set(selected_leaf_keys)
-    resources: list[NativeSkinnedResourceNode] = []
-    for node in resolved:
-        regular = None
-        if node.key in selected_key_set:
-            obj = objects_by_key[node.key]
-            regular = parse_regular_skinned_resource(
-                obj.blob,
-                corestream_data,
-                object_id=obj.object_id,
-                stream_offset=obj.stream_offset,
-                stream_size=obj.stream_size,
-                skeleton_bone_count=skeleton.bone_count,
-            )
-        resources.append(
-            NativeSkinnedResourceNode(
-                key=node.key,
-                object_id=node.object_id,
-                kind=node.kind,
-                skeleton_id=node.skeleton_id,
-                child_keys=node.child_keys,
-                child_tokens=node.child_tokens,
-                lod_thresholds=node.lod_thresholds,
-                regular=regular,
-                link=node.link,
-            )
-        )
-    resource_tuple = tuple(resources)
     resources_by_key = {node.key: node for node in resource_tuple}
     selected_resource_list: list[NativeRegularSkinnedResource] = []
-    for key in selected_leaf_keys:
+    for key in root_info.selected_leaf_keys:
         regular = resources_by_key[key].regular
         if regular is None:
             raise AssertionError("Selected skinned leaf was not decoded")
         selected_resource_list.append(regular)
-    linked_parts = _load_linked_parts(
-        tuple(resources_by_key[key] for key in root_info.linked_keys),
-        mesh_objects,
-        corestream_data,
-        header,
-        skeleton,
-    )
     selected_resources = tuple(selected_resource_list) + tuple(
         leaf.regular
         for part in linked_parts
@@ -635,6 +687,7 @@ def parse_native_skinned_model(
         objects,
         corestream_data,
         material_tokens,
+        glow_palette=glow_palette,
     )
     textures = material_set.textures
     logical_textures = material_set.logical_textures
@@ -650,9 +703,9 @@ def parse_native_skinned_model(
         header=header,
         sections=sections,
         resources=resource_tuple,
-        root_key=root.key,
-        root_token=root.object_id,
-        selected_leaf_keys=selected_leaf_keys,
+        root_key=root_info.key,
+        root_token=root_info.object_id,
+        selected_leaf_keys=root_info.selected_leaf_keys,
         skeleton=skeleton,
         textures=textures,
         logical_textures=logical_textures,
@@ -676,6 +729,7 @@ def parse_native_skinned_model(
             corestream_data
         ).hexdigest(),
         linked_parts=linked_parts,
+        head_leaf_keys=head_leaf_keys,
     )
 
 
@@ -685,33 +739,13 @@ def load_native_skinned_model(
     *,
     root_token: int | None = None,
 ) -> NativeSkinnedModel:
-    normalized_path = model_path.casefold()
-    with KillzoneArchiveSource(source_path) as source:
-        catalog = source.load_catalog()
-        entries_by_path = {
-            entry.path.as_posix().casefold(): entry
-            for entry in catalog.entries
-        }
-        entry = entries_by_path.get(normalized_path)
-        if entry is None:
-            raise CoreFormatError(
-                f"Native model Core is not in the catalog: {model_path}"
-            )
-        stream_path = entry.path.with_suffix(".corestream").as_posix()
-        stream_entry = entries_by_path.get(stream_path.casefold())
-        if stream_entry is None:
-            raise CoreFormatError(
-                f"{entry.path.as_posix()}: paired CoreStream is missing"
-            )
-        core_data = source.read_entry_range(entry, 0, entry.size)
-        corestream_data = source.read_entry_range(
-            stream_entry, 0, stream_entry.size
-        )
+    files = read_native_core_files(source_path, model_path)
     try:
         return parse_native_skinned_model(
-            core_data,
-            corestream_data,
+            files.core,
+            files.corestream,
             root_token=root_token,
+            glow_palette=files.glow_palette,
         )
     except CoreFormatError as exc:
         raise CoreFormatError(f"{model_path}: {exc}") from exc

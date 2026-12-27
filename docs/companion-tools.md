@@ -76,12 +76,21 @@ Core, such as `localcache.ps2/lumps/level.10.mountainpass.core`.
 | `--material-png FILE` | | Render with the material previews connected |
 | `--texture-log FILE` | | JSON log of every selected texture |
 
-The texture log gives each texture a `resolution_status`:
+The renders show the whole map without its sky. Fog and the collections that an
+import turns off are not in them.
+
+The report has the totals of the import: models and triangles, placed objects by
+role, grass, lights, areas, and models without a place. Version 7 of the report
+renamed the entries for "direct" world geometry, which no level has.
+
+In the texture log, `paths` says whether a texture is on something that is
+visible after an import (`visible`), or only on models that are hidden
+(`hidden-model`). Each texture has a `resolution_status`:
 
 | Status | Meaning |
 |---|---|
 | `resolved-packed-image` | Decoded and packed. This does not mean that the complete material is exact. |
-| `unresolved-dynamic-glow-palette` | `GLOW_8`; its palette is created while the game runs |
+| `unresolved-glow-palette` | `GLOW_8`, and the source does not have `effects/glow/glow-palette.act`, which holds its colors |
 | `invalid-empty-placeholder` | The game stores no image for this texture |
 | `decoded-but-blender-image-missing` | Decoded, but no Blender image was found |
 | `unresolved-no-rgba-image` | No color image could be decoded |
@@ -90,8 +99,9 @@ It also gives each use of a texture a `render_status`:
 
 | Status | Meaning |
 |---|---|
+| `composed-with-native-equations` | Part of the combined layers of the material |
+| `not-composed-...` | Left out of the combined layers, with the reason in the name |
 | `bounded-alphaadd-preview` | Single-layer `ALPHAADD` preview |
-| `resolved-bounded-alphaadd-layerbumpdot3-composition` | Either layer of the HQ Grounds two-layer preview |
 | `diagnostic-write-preview` | Layer-0 `WRITE` preview |
 | `diagnostic-maskedwrite-alphaadd-cutout-preview` | Either layer of the foliage cutout preview |
 | `diagnostic-color-preview` | One decoded color layer, with or without Native V4-8, shown for diagnosis. `preview_mode` tells them apart. |

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import struct
 import unittest
 
 from io_scene_killzone.core.core_format import CoreHeader, CoreString
 from io_scene_killzone.core.errors import CoreFormatError
+from io_scene_killzone.core.native_grass import NativeGrass
 from io_scene_killzone.core.native_level import (
     NativeCollisionMeshInstance,
     NativeCoreObject,
@@ -19,6 +21,7 @@ from io_scene_killzone.core.native_level import (
     parse_native_collision_mesh_instances,
     parse_native_level_instances,
 )
+from io_scene_killzone.core.native_placement import NativePlacedModel
 from io_scene_killzone.core.native_static_geometry import (
     NativeRegularStaticResource,
     NativeStaticMeshRecord,
@@ -404,7 +407,7 @@ class NativeStaticPacketTests(unittest.TestCase):
 
 
 class NativeStaticGraphTests(unittest.TestCase):
-    def test_imports_unreferenced_roots_at_identity_and_instance_children(self) -> None:
+    def test_keeps_models_without_a_place_apart(self) -> None:
         regular_a = _regular(NativeObjectKey(0x100, 0), 1, 10)
         regular_lod0 = _regular(NativeObjectKey(0x200, 0), 2, 20)
         regular_lod1 = _regular(NativeObjectKey(0x300, 0), 3, 30)
@@ -437,17 +440,94 @@ class NativeStaticGraphTests(unittest.TestCase):
         plan = build_static_render_plan(resources, instances)
 
         self.assertEqual(set(plan.roots), {multi.key, regular_direct.key})
-        self.assertEqual(plan.direct_roots, (multi.key,))
+        self.assertEqual(plan.direct_occurrences, ())
+        self.assertEqual(plan.unplaced_roots, (multi.key,))
         self.assertEqual(
-            tuple(value.leaf_key for value in plan.direct_occurrences),
+            tuple(value.leaf_key for value in plan.unplaced_occurrences),
             (regular_a.key, regular_lod0.key),
         )
         self.assertEqual(
             tuple(value.leaf_key for value in plan.instance_occurrences),
             (regular_lod0.key, regular_direct.key),
         )
-        self.assertEqual(plan.direct_triangle_count, 30)
         self.assertEqual(plan.instance_triangle_count, 60)
+
+    def test_expands_placed_models_and_their_other_states(self) -> None:
+        whole = _regular(NativeObjectKey(0x100, 0), 1, 10)
+        broken = _regular(NativeObjectKey(0x200, 0), 2, 20)
+        matrix = (
+            *(1.0, 0.0, 0.0, 0.0),
+            *(0.0, 1.0, 0.0, 0.0),
+            *(0.0, 0.0, 1.0, 0.0),
+            *(5.0, 6.0, 7.0, 1.0),
+        )
+        first = NativePlacedModel(
+            key=NativeObjectKey(0x700, 0),
+            object_id=7,
+            type_name="DestructibleObjectInstance",
+            role="destructible",
+            name="Crate",
+            state="",
+            model_token=1,
+            default_animation_token=0,
+            parent_token=0,
+            matrix=matrix,
+        )
+        plan = build_static_render_plan(
+            (whole, broken),
+            (),
+            placed_models=(
+                first,
+                replace(first, state="destroyed", model_token=2),
+                # A skinned model, which is not among the static ones.
+                replace(first, model_token=3),
+            ),
+        )
+
+        self.assertEqual(plan.unplaced_occurrences, ())
+        (placed,) = plan.instance_occurrences
+        self.assertEqual(
+            (placed.leaf_key, placed.path, placed.matrix),
+            (whole.key, "placed", matrix),
+        )
+        (other,) = plan.alternate_occurrences
+        self.assertEqual(
+            (other.leaf_key, other.path, other.state),
+            (broken.key, "alternate", "destroyed"),
+        )
+        # What the level does not show at first is not counted.
+        self.assertEqual(plan.instance_triangle_count, 10)
+
+    def test_grass_is_apart_from_all_other_models(self) -> None:
+        crate = _regular(NativeObjectKey(0x100, 0), 1, 10)
+        near = _regular(NativeObjectKey(0x200, 0), 2, 20)
+        far = _regular(NativeObjectKey(0x300, 0), 3, 5)
+        bush = _wrapper(
+            NativeObjectKey(0x400, 0), 4, "lod", (near.key, far.key)
+        )
+        grass = NativeGrass(
+            key=NativeObjectKey(0x700, 0),
+            object_id=7,
+            name="Bushes",
+            model_token=bush.object_id,
+            sort_order=0,
+            sort_mode=0,
+            is_drawn=True,
+            maximum_visible_distance=60.0,
+            wind_distance=15.0,
+            wind_angle=0.5,
+            clumps=(),
+        )
+        plan = build_static_render_plan(
+            (crate, near, far, bush), (), grass=(grass,)
+        )
+        self.assertEqual(plan.unplaced_roots, (crate.key,))
+        self.assertEqual(plan.instance_occurrences, ())
+        (occurrence,) = plan.grass_occurrences
+        self.assertEqual(
+            (occurrence.leaf_key, occurrence.instance_key, occurrence.path),
+            (near.key, grass.key, "grass"),
+        )
 
     def test_selects_one_standalone_static_model_root(self) -> None:
         regular_a = _regular(NativeObjectKey(0x100, 0), 1, 10)

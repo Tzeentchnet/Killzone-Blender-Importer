@@ -3,16 +3,31 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
 import hashlib
 import math
 from pathlib import Path
 import struct
+from typing import TYPE_CHECKING
 
 from .archive_source import KillzoneArchiveSource
-from .core_format import CoreHeader, core_header_prefix_size, parse_core_header
+from .core_format import CoreHeader
 from .errors import CoreFormatError
+from .native_core_files import read_native_core_files
+from .native_core_sections import (
+    NativeCoreObject,
+    NativeCoreSection,
+    NativeObjectKey,
+    parse_native_core_sections,
+    validate_native_corestream,
+)
+from .native_grass import NativeGrass, parse_native_grass
+from .native_mesh_settings import (
+    NativeMeshSettings,
+    parse_native_mesh_settings,
+)
+from .native_placement import NativePlacedModel, parse_native_placed_models
 from .native_static_geometry import (
     NativeRegularStaticResource,
     parse_regular_static_resource,
@@ -24,14 +39,12 @@ from .native_level_material import (
     NativeMaterial,
     parse_selected_material_set,
 )
+from .native_zones import NativeZones, parse_native_zones
 
-CORE_STREAM_MAGIC = b"<CoreStreamData>"
+if TYPE_CHECKING:
+    from .native_posed_model import NativePosedModel
 
 _U32 = struct.Struct("<I")
-_SECTION_HEADER = struct.Struct("<5I")
-_EXPANDED_DIRECTORY_ENTRY = struct.Struct("<8I")
-_BONE_MAP_DIRECTORY_ENTRY = struct.Struct("<6I")
-_COMPACT_DIRECTORY_ENTRY = struct.Struct("<2I")
 
 _STATIC_RESOURCE_TYPES = {
     "RegularStaticMeshResource",
@@ -50,27 +63,6 @@ _COLLISION_RESOURCE_TYPES = {
     "CollisionResourcePolySoup",
     "CollisionMultiResource",
 }
-_EXPANDED_TYPES = (
-    _STATIC_RESOURCE_TYPES
-    | _SKINNED_RESOURCE_TYPES
-    | _COLLISION_RESOURCE_TYPES
-    | {
-        "DecalResource",
-        "Texture",
-        "AnimatedTexture",
-        "Material",
-        "Skeleton",
-        "SkeletonAnimationResource",
-    }
-)
-_BONE_MAP_TYPES = {"SkeletonAnimationBoneMap"}
-_COMPACT_TYPES = {
-    "CollisionMeshInstance",
-    "ProximitySensorInstance",
-    "SimpleAnimatingSkinnedMeshInstance",
-    "StaticMeshInstance",
-}
-_WANTED_TYPES = _EXPANDED_TYPES | _BONE_MAP_TYPES | _COMPACT_TYPES
 
 _IDENTITY_MATRIX = (
     1.0,
@@ -90,39 +82,6 @@ _IDENTITY_MATRIX = (
     0.0,
     1.0,
 )
-
-_MAX_SECTION_OBJECTS = 1_000_000
-_MAX_SECTION_PROPERTIES = 10_000
-
-
-@dataclass(frozen=True, slots=True, order=True)
-class NativeObjectKey:
-    section_offset: int
-    object_index: int
-
-
-@dataclass(frozen=True, slots=True)
-class NativeCoreObject:
-    key: NativeObjectKey
-    type_name: str
-    object_id: int
-    blob_offset: int
-    blob: bytes
-    identity_words: tuple[int, int, int, int] | None
-    stream_offset: int
-    stream_size: int
-
-
-@dataclass(frozen=True, slots=True)
-class NativeCoreSection:
-    type_name: str
-    offset: int
-    end_offset: int
-    data_offset: int
-    inheritance_level: int
-    property_count: int
-    directory_kind: str
-    objects: tuple[NativeCoreObject, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -231,10 +190,23 @@ class NativeStaticOccurrence:
     instance_key: NativeObjectKey | None
     matrix: tuple[float, ...]
     path: str
+    # Which state of a placed object this shows; empty for its first one.
+    state: str = ""
 
 
 @dataclass(frozen=True, slots=True)
 class NativeStaticRenderPlan:
+    """What to draw, and where.
+
+    ``direct_*`` is a standalone model, shown by itself. In a level, every
+    model belongs to an object that says where it goes: ``instance_*`` has all
+    of those. ``alternate_occurrences`` are models of other states, such as a
+    destroyed crate, and ``unplaced_occurrences`` are models that no object of
+    the level places. Neither is visible when the level starts, so the totals
+    leave them out. So do the ``grass_occurrences``, one for each mesh of the
+    model of a grass object, without the places of its clumps.
+    """
+
     roots: tuple[NativeObjectKey, ...]
     direct_roots: tuple[NativeObjectKey, ...]
     direct_occurrences: tuple[NativeStaticOccurrence, ...]
@@ -243,6 +215,10 @@ class NativeStaticRenderPlan:
     direct_triangle_count: int
     instance_packet_count: int
     instance_triangle_count: int
+    alternate_occurrences: tuple[NativeStaticOccurrence, ...] = ()
+    unplaced_roots: tuple[NativeObjectKey, ...] = ()
+    unplaced_occurrences: tuple[NativeStaticOccurrence, ...] = ()
+    grass_occurrences: tuple[NativeStaticOccurrence, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -264,6 +240,17 @@ class NativeLevel:
     physical_triangle_count: int
     source_core_sha256: str
     source_corestream_sha256: str
+    # Everything with a place that is not plain scenery.
+    placed_models: tuple[NativePlacedModel, ...] = ()
+    # The skinned ones among them, by model and default clip.
+    posed_models: tuple[NativePosedModel, ...] = ()
+    # Fields of grass and bushes, each with one model.
+    grass: tuple[NativeGrass, ...] = ()
+    # Lights, light and fog areas, and the sky.
+    zones: NativeZones = NativeZones()
+    mesh_settings: Mapping[NativeObjectKey, NativeMeshSettings] = field(
+        default_factory=dict
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -277,378 +264,6 @@ class NativeLevelAsset:
 def _require_range(data: bytes, offset: int, size: int, label: str) -> None:
     if offset < 0 or size < 0 or offset > len(data) or size > len(data) - offset:
         raise CoreFormatError(f"{label} is truncated")
-
-
-def _validate_property_descriptors(
-    body: bytes,
-    offset: int,
-    property_count: int,
-    string_count: int,
-) -> None:
-    _require_range(
-        body,
-        offset,
-        property_count * 16,
-        "Core typed-section property descriptors",
-    )
-    for index in range(property_count):
-        string_index = _U32.unpack_from(body, offset + index * 16)[0]
-        if string_index >= string_count:
-            raise CoreFormatError(
-                "Core typed-section property descriptor has an invalid "
-                "string index"
-            )
-
-
-def _parse_expanded_section_candidate(
-    body: bytes,
-    *,
-    offset: int,
-    type_name: str,
-    type_index: int,
-    string_count: int,
-    corestream_size: int,
-) -> NativeCoreSection | None:
-    _require_range(body, offset, _SECTION_HEADER.size, "Core section header")
-    data_offset, actual_type, object_count, inheritance, property_count = (
-        _SECTION_HEADER.unpack_from(body, offset)
-    )
-    if actual_type != type_index:
-        return None
-    if (
-        object_count > _MAX_SECTION_OBJECTS
-        or property_count > _MAX_SECTION_PROPERTIES
-    ):
-        return None
-    expected_data_offset = (
-        0x1C + 0x10 * property_count + 0x20 * object_count
-    )
-    if data_offset != expected_data_offset:
-        return None
-
-    descriptor_offset = offset + _SECTION_HEADER.size
-    try:
-        _validate_property_descriptors(
-            body, descriptor_offset, property_count, string_count
-        )
-    except CoreFormatError:
-        return None
-    prefix_offset = descriptor_offset + property_count * 16
-    _require_range(body, prefix_offset, 8, "Core expanded section prefix")
-    if struct.unpack_from("<2I", body, prefix_offset) != (1, 1):
-        return None
-
-    directory_offset = prefix_offset + 8
-    directory_size = object_count * _EXPANDED_DIRECTORY_ENTRY.size
-    _require_range(
-        body,
-        directory_offset,
-        directory_size,
-        "Core expanded section directory",
-    )
-    prefix_word_offset = offset + data_offset
-    _require_range(body, prefix_word_offset, 4, "Core object prefix")
-    if _U32.unpack_from(body, prefix_word_offset)[0] != 0:
-        return None
-
-    blob_cursor = prefix_word_offset + 4
-    objects: list[NativeCoreObject] = []
-    for object_index in range(object_count):
-        values = _EXPANDED_DIRECTORY_ENTRY.unpack_from(
-            body,
-            directory_offset
-            + object_index * _EXPANDED_DIRECTORY_ENTRY.size,
-        )
-        blob_size = values[0]
-        object_id = values[1]
-        stream_offset = values[6]
-        stream_size = values[7]
-        if (
-            stream_offset > corestream_size
-            or stream_size > corestream_size - stream_offset
-        ):
-            return None
-        if blob_size > len(body) - blob_cursor:
-            return None
-        objects.append(
-            NativeCoreObject(
-                key=NativeObjectKey(offset, object_index),
-                type_name=type_name,
-                object_id=object_id,
-                blob_offset=blob_cursor,
-                blob=body[blob_cursor : blob_cursor + blob_size],
-                identity_words=values[2:6],
-                stream_offset=stream_offset,
-                stream_size=stream_size,
-            )
-        )
-        blob_cursor += blob_size
-
-    return NativeCoreSection(
-        type_name=type_name,
-        offset=offset,
-        end_offset=blob_cursor,
-        data_offset=data_offset,
-        inheritance_level=inheritance,
-        property_count=property_count,
-        directory_kind="expanded",
-        objects=tuple(objects),
-    )
-
-
-def _parse_compact_section_candidate(
-    body: bytes,
-    *,
-    offset: int,
-    type_name: str,
-    type_index: int,
-    string_count: int,
-) -> NativeCoreSection | None:
-    _require_range(body, offset, _SECTION_HEADER.size, "Core section header")
-    data_offset, actual_type, object_count, inheritance, property_count = (
-        _SECTION_HEADER.unpack_from(body, offset)
-    )
-    if actual_type != type_index:
-        return None
-    if (
-        object_count > _MAX_SECTION_OBJECTS
-        or property_count > _MAX_SECTION_PROPERTIES
-    ):
-        return None
-    base = 0x1C + 0x10 * property_count + 8 * object_count
-    if data_offset not in (base, base + 8):
-        return None
-
-    descriptor_offset = offset + _SECTION_HEADER.size
-    try:
-        _validate_property_descriptors(
-            body, descriptor_offset, property_count, string_count
-        )
-    except CoreFormatError:
-        return None
-    prefix_offset = descriptor_offset + property_count * 16
-    _require_range(body, prefix_offset, 8, "Core compact section prefix")
-    if struct.unpack_from("<2I", body, prefix_offset) != (0, 0):
-        return None
-
-    directory_offset = prefix_offset + 8
-    directory_size = object_count * _COMPACT_DIRECTORY_ENTRY.size
-    _require_range(
-        body,
-        directory_offset,
-        directory_size,
-        "Core compact section directory",
-    )
-    alignment_offset = directory_offset + directory_size
-    alignment_size = offset + data_offset - alignment_offset
-    if alignment_size not in (0, 8):
-        return None
-    if any(body[alignment_offset : alignment_offset + alignment_size]):
-        return None
-
-    prefix_word_offset = offset + data_offset
-    _require_range(body, prefix_word_offset, 4, "Core object prefix")
-    if _U32.unpack_from(body, prefix_word_offset)[0] != 0:
-        return None
-
-    blob_cursor = prefix_word_offset + 4
-    objects: list[NativeCoreObject] = []
-    for object_index in range(object_count):
-        blob_size, object_id = _COMPACT_DIRECTORY_ENTRY.unpack_from(
-            body,
-            directory_offset
-            + object_index * _COMPACT_DIRECTORY_ENTRY.size,
-        )
-        if blob_size > len(body) - blob_cursor:
-            return None
-        objects.append(
-            NativeCoreObject(
-                key=NativeObjectKey(offset, object_index),
-                type_name=type_name,
-                object_id=object_id,
-                blob_offset=blob_cursor,
-                blob=body[blob_cursor : blob_cursor + blob_size],
-                identity_words=None,
-                stream_offset=0,
-                stream_size=0,
-            )
-        )
-        blob_cursor += blob_size
-
-    return NativeCoreSection(
-        type_name=type_name,
-        offset=offset,
-        end_offset=blob_cursor,
-        data_offset=data_offset,
-        inheritance_level=inheritance,
-        property_count=property_count,
-        directory_kind="compact",
-        objects=tuple(objects),
-    )
-
-
-def _parse_bone_map_section_candidate(
-    body: bytes,
-    *,
-    offset: int,
-    type_name: str,
-    type_index: int,
-    string_count: int,
-) -> NativeCoreSection | None:
-    _require_range(body, offset, _SECTION_HEADER.size, "Core section header")
-    data_offset, actual_type, object_count, inheritance, property_count = (
-        _SECTION_HEADER.unpack_from(body, offset)
-    )
-    if actual_type != type_index:
-        return None
-    if (
-        object_count > _MAX_SECTION_OBJECTS
-        or property_count > _MAX_SECTION_PROPERTIES
-    ):
-        return None
-    directory_end = (
-        0x1C + 0x10 * property_count + 0x18 * object_count
-    )
-    expected_data_offset = (
-        (directory_end + 4 + 0x0F) & ~0x0F
-    ) - 4
-    if data_offset != expected_data_offset:
-        return None
-
-    descriptor_offset = offset + _SECTION_HEADER.size
-    try:
-        _validate_property_descriptors(
-            body, descriptor_offset, property_count, string_count
-        )
-    except CoreFormatError:
-        return None
-    prefix_offset = descriptor_offset + property_count * 16
-    _require_range(body, prefix_offset, 8, "Core BoneMap section prefix")
-    if struct.unpack_from("<2I", body, prefix_offset) != (1, 0):
-        return None
-
-    directory_offset = prefix_offset + 8
-    directory_size = object_count * _BONE_MAP_DIRECTORY_ENTRY.size
-    _require_range(
-        body,
-        directory_offset,
-        directory_size,
-        "Core BoneMap section directory",
-    )
-    alignment_offset = directory_offset + directory_size
-    prefix_word_offset = offset + data_offset
-    if any(body[alignment_offset:prefix_word_offset]):
-        return None
-    _require_range(body, prefix_word_offset, 4, "Core object prefix")
-    if _U32.unpack_from(body, prefix_word_offset)[0] != 0:
-        return None
-
-    blob_cursor = prefix_word_offset + 4
-    objects: list[NativeCoreObject] = []
-    for object_index in range(object_count):
-        values = _BONE_MAP_DIRECTORY_ENTRY.unpack_from(
-            body,
-            directory_offset
-            + object_index * _BONE_MAP_DIRECTORY_ENTRY.size,
-        )
-        blob_size = values[0]
-        if blob_size > len(body) - blob_cursor:
-            return None
-        objects.append(
-            NativeCoreObject(
-                key=NativeObjectKey(offset, object_index),
-                type_name=type_name,
-                object_id=values[1],
-                blob_offset=blob_cursor,
-                blob=body[blob_cursor : blob_cursor + blob_size],
-                identity_words=values[2:6],
-                stream_offset=0,
-                stream_size=0,
-            )
-        )
-        blob_cursor += blob_size
-
-    return NativeCoreSection(
-        type_name=type_name,
-        offset=offset,
-        end_offset=blob_cursor,
-        data_offset=data_offset,
-        inheritance_level=inheritance,
-        property_count=property_count,
-        directory_kind="bone-map",
-        objects=tuple(objects),
-    )
-
-
-def parse_native_core_sections(
-    core_data: bytes,
-    corestream_size: int,
-) -> tuple[CoreHeader, tuple[NativeCoreSection, ...]]:
-    if len(core_data) < 24:
-        raise CoreFormatError("Native Core header is truncated")
-    required = core_header_prefix_size(core_data[:24], len(core_data))
-    header = parse_core_header(core_data[:required], len(core_data))
-    if header.variant != 5:
-        raise CoreFormatError("Native Core must use variant 5")
-    body = core_data[header.body_offset :]
-
-    type_indices: dict[str, tuple[int, ...]] = {}
-    for type_name in _WANTED_TYPES:
-        indices = tuple(
-            index
-            for index, value in enumerate(header.strings)
-            if value.utf8 == type_name
-        )
-        if indices:
-            type_indices[type_name] = indices
-
-    sections_by_offset: dict[int, NativeCoreSection] = {}
-    for offset in range(0, len(body) - _SECTION_HEADER.size + 1, 4):
-        actual_type = _U32.unpack_from(body, offset + 4)[0]
-        for type_name, indices in type_indices.items():
-            if actual_type not in indices:
-                continue
-            if type_name in _EXPANDED_TYPES:
-                section = _parse_expanded_section_candidate(
-                    body,
-                    offset=offset,
-                    type_name=type_name,
-                    type_index=actual_type,
-                    string_count=len(header.strings),
-                    corestream_size=corestream_size,
-                )
-            elif type_name in _BONE_MAP_TYPES:
-                section = _parse_bone_map_section_candidate(
-                    body,
-                    offset=offset,
-                    type_name=type_name,
-                    type_index=actual_type,
-                    string_count=len(header.strings),
-                )
-            else:
-                section = _parse_compact_section_candidate(
-                    body,
-                    offset=offset,
-                    type_name=type_name,
-                    type_index=actual_type,
-                    string_count=len(header.strings),
-                )
-            if section is None:
-                continue
-            existing = sections_by_offset.get(offset)
-            if existing is not None and existing != section:
-                raise CoreFormatError(
-                    "Core section offset has conflicting valid layouts"
-                )
-            sections_by_offset[offset] = section
-
-    sections = tuple(
-        sections_by_offset[offset] for offset in sorted(sections_by_offset)
-    )
-    for previous, current in zip(sections, sections[1:]):
-        if current.offset < previous.end_offset:
-            raise CoreFormatError("Validated native Core sections overlap")
-    return header, sections
 
 
 def parse_native_level_sections(
@@ -1290,7 +905,14 @@ def build_static_render_plan(
     resources: tuple[NativeStaticResourceNode, ...],
     instances: tuple[NativeStaticInstance, ...],
     collision_instances: tuple[NativeCollisionMeshInstance, ...] = (),
+    placed_models: tuple[NativePlacedModel, ...] = (),
+    grass: tuple[NativeGrass, ...] = (),
 ) -> NativeStaticRenderPlan:
+    """Expand everything that a level places into static meshes.
+
+    Skinned models in ``placed_models`` are skipped.
+    """
+
     nodes_by_key = {node.key: node for node in resources}
     if len(nodes_by_key) != len(resources):
         raise CoreFormatError("Static resource graph has duplicate keys")
@@ -1331,23 +953,58 @@ def build_static_render_plan(
                 )
             )
 
-    direct_roots = tuple(
+    alternate_occurrences: list[NativeStaticOccurrence] = []
+    tokens = {node.object_id for node in resources}
+    for placed in placed_models:
+        if placed.model_token not in tokens:
+            continue
+        source_key = _resolve_resource_token(placed.model_token, resources).key
+        instance_target_keys.add(source_key)
+        (alternate_occurrences if placed.state else instance_occurrences).extend(
+            NativeStaticOccurrence(
+                leaf_key=leaf_key,
+                source_key=source_key,
+                instance_key=placed.key,
+                matrix=placed.matrix,
+                path="alternate" if placed.state else "placed",
+                state=placed.state,
+            )
+            for leaf_key in _expand_resource(
+                source_key, nodes_by_key, memo, set()
+            )
+        )
+
+    grass_occurrences: list[NativeStaticOccurrence] = []
+    for item in grass:
+        source_key = _resolve_resource_token(item.model_token, resources).key
+        instance_target_keys.add(source_key)
+        grass_occurrences.extend(
+            NativeStaticOccurrence(
+                leaf_key=leaf_key,
+                source_key=source_key,
+                instance_key=item.key,
+                matrix=_IDENTITY_MATRIX,
+                path="grass",
+            )
+            for leaf_key in _expand_resource(
+                source_key, nodes_by_key, memo, set()
+            )
+        )
+
+    unplaced_roots = tuple(
         key for key in roots if key not in instance_target_keys
     )
-    direct_occurrences: list[NativeStaticOccurrence] = []
-    for root_key in direct_roots:
-        for leaf_key in _expand_resource(
-            root_key, nodes_by_key, memo, set()
-        ):
-            direct_occurrences.append(
-                NativeStaticOccurrence(
-                    leaf_key=leaf_key,
-                    source_key=root_key,
-                    instance_key=None,
-                    matrix=_IDENTITY_MATRIX,
-                    path="direct",
-                )
-            )
+    unplaced_occurrences = tuple(
+        NativeStaticOccurrence(
+            leaf_key=leaf_key,
+            source_key=root_key,
+            instance_key=None,
+            matrix=_IDENTITY_MATRIX,
+            path="unplaced",
+        )
+        for root_key in unplaced_roots
+        for leaf_key in _expand_resource(root_key, nodes_by_key, memo, set())
+    )
 
     def totals(
         occurrences: tuple[NativeStaticOccurrence, ...],
@@ -1364,19 +1021,21 @@ def build_static_render_plan(
             triangle_count += node.regular.triangle_count
         return packet_count, triangle_count
 
-    direct_tuple = tuple(direct_occurrences)
     instance_tuple = tuple(instance_occurrences)
-    direct_packets, direct_triangles = totals(direct_tuple)
     instance_packets, instance_triangles = totals(instance_tuple)
     return NativeStaticRenderPlan(
         roots=roots,
-        direct_roots=direct_roots,
-        direct_occurrences=direct_tuple,
+        direct_roots=(),
+        direct_occurrences=(),
         instance_occurrences=instance_tuple,
-        direct_packet_count=direct_packets,
-        direct_triangle_count=direct_triangles,
+        direct_packet_count=0,
+        direct_triangle_count=0,
         instance_packet_count=instance_packets,
         instance_triangle_count=instance_triangles,
+        alternate_occurrences=tuple(alternate_occurrences),
+        unplaced_roots=unplaced_roots,
+        unplaced_occurrences=unplaced_occurrences,
+        grass_occurrences=tuple(grass_occurrences),
     )
 
 
@@ -1448,19 +1107,15 @@ def parse_native_level(
     corestream_data: bytes,
     *,
     include_textures: bool = True,
+    glow_palette: bytes = b"",
 ) -> NativeLevel:
-    if len(corestream_data) < 0x40:
-        raise CoreFormatError("Native level CoreStream header is truncated")
-    if corestream_data[: len(CORE_STREAM_MAGIC)] != CORE_STREAM_MAGIC:
-        raise CoreFormatError("Native level CoreStream magic is invalid")
-    if any(corestream_data[len(CORE_STREAM_MAGIC) : 0x40]):
-        raise CoreFormatError(
-            "Native level CoreStream reserved header bytes are non-zero"
-        )
+    # Skinned models build on the static resources of this module.
+    from .native_posed_model import parse_native_posed_models
 
     header, sections = parse_native_level_sections(
         core_data, len(corestream_data)
     )
+    validate_native_corestream(header, corestream_data)
     objects = tuple(obj for section in sections for obj in section.objects)
     resources = parse_native_static_resources(
         objects,
@@ -1478,16 +1133,41 @@ def parse_native_level(
         resources,
     )
 
+    placed_models = parse_native_placed_models(header, sections)
+    grass = parse_native_grass(header, sections)
     render_plan = build_static_render_plan(
         resources,
         instances,
         collision_instances,
+        placed_models,
+        grass,
     )
+    static_tokens = {node.object_id for node in resources}
+    posed_models = parse_native_posed_models(
+        header,
+        sections,
+        corestream_data,
+        (
+            (placed.model_token, placed.default_animation_token)
+            for placed in placed_models
+            if placed.model_token not in static_tokens
+        ),
+    )
+    # The material plan calls these direct: nothing visible uses them.
     direct_material_tokens = _occurrence_material_tokens(
-        render_plan.direct_occurrences, resources
+        render_plan.alternate_occurrences + render_plan.unplaced_occurrences,
+        resources,
     )
-    instance_material_tokens = _occurrence_material_tokens(
-        render_plan.instance_occurrences, resources
+    instance_material_tokens = tuple(
+        sorted(
+            set(
+                _occurrence_material_tokens(
+                    render_plan.instance_occurrences
+                    + render_plan.grass_occurrences,
+                    resources,
+                )
+            ).union(*(model.material_tokens for model in posed_models))
+        )
     )
     if include_textures:
         material_set = parse_selected_material_set(
@@ -1495,6 +1175,7 @@ def parse_native_level(
             corestream_data,
             direct_material_tokens,
             instance_material_tokens,
+            glow_palette=glow_palette,
         )
         textures = material_set.textures
         logical_textures = material_set.logical_textures
@@ -1544,6 +1225,11 @@ def parse_native_level(
         source_corestream_sha256=hashlib.sha256(
             corestream_data
         ).hexdigest(),
+        placed_models=placed_models,
+        posed_models=posed_models,
+        grass=grass,
+        zones=parse_native_zones(header, sections),
+        mesh_settings=parse_native_mesh_settings(header, sections),
     )
 
 
@@ -1593,33 +1279,13 @@ def load_native_level(
     *,
     include_textures: bool = True,
 ) -> NativeLevel:
-    normalized_path = level_path.casefold()
-    with KillzoneArchiveSource(source_path) as source:
-        catalog = source.load_catalog()
-        entries_by_path = {
-            entry.path.as_posix().casefold(): entry
-            for entry in catalog.entries
-        }
-        entry = entries_by_path.get(normalized_path)
-        if entry is None:
-            raise CoreFormatError(
-                f"Native level Core is not in the catalog: {level_path}"
-            )
-        stream_path = entry.path.with_suffix(".corestream").as_posix()
-        stream_entry = entries_by_path.get(stream_path.casefold())
-        if stream_entry is None:
-            raise CoreFormatError(
-                f"{entry.path.as_posix()}: paired CoreStream is missing"
-            )
-        core_data = source.read_entry_range(entry, 0, entry.size)
-        corestream_data = source.read_entry_range(
-            stream_entry, 0, stream_entry.size
-        )
+    files = read_native_core_files(source_path, level_path)
     try:
         return parse_native_level(
-            core_data,
-            corestream_data,
+            files.core,
+            files.corestream,
             include_textures=include_textures,
+            glow_palette=files.glow_palette,
         )
     except CoreFormatError as exc:
         raise CoreFormatError(f"{level_path}: {exc}") from exc

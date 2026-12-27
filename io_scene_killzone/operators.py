@@ -42,6 +42,11 @@ from .native_level_io import (
     NativeMaterialPreviewOptions,
     import_native_level,
 )
+from .native_level_view import (
+    native_level_collections,
+    show_native_level_as_imported,
+    show_native_level_from,
+)
 from .native_skinned_io import import_native_skinned_model
 from .native_static_io import import_native_static_model
 from .native_texture_io import import_native_texture
@@ -235,7 +240,11 @@ def _texture_items(
         "textures",
         values,
         lambda value: value.display_name,
-        lambda value: value.path,
+        lambda value: (
+            f"{value.path} - texture 0x{value.texture_token:08X}"
+            if value.texture_token
+            else value.path
+        ),
     )
 
 
@@ -847,6 +856,8 @@ _ROLLBACK_DATA_COLLECTIONS = (
     "collections",
     "armatures",
     "actions",
+    "lights",
+    "node_groups",
 )
 
 
@@ -904,7 +915,7 @@ def _material_preview_options(
     scene: bpy.types.Scene,
 ) -> NativeMaterialPreviewOptions:
     return NativeMaterialPreviewOptions(
-        artist_lightmap_layers=scene.kz_material_artist_lightmaps,
+        compose_layers=scene.kz_material_compose_layers,
         artist_fallback=scene.kz_material_artist_fallback,
     )
 
@@ -958,10 +969,6 @@ class KZ_OT_import_map(bpy.types.Operator):
         context.scene.kz_last_native_level = asset.path
         if context.scene.kz_import_map_textures:
             _apply_preview_view_transform(context.scene)
-        total_triangles = (
-            result.level.render_plan.direct_triangle_count
-            + result.level.render_plan.instance_triangle_count
-        )
         texture_status = (
             f"{result.decoded_image_count:,} decoded images, "
             f"{sum(result.material_preview_counts.values()):,} visible "
@@ -969,20 +976,74 @@ class KZ_OT_import_map(bpy.types.Operator):
             if context.scene.kz_import_map_textures
             else "geometry only"
         )
-        visual_prop_count = (
-            len(result.static_instance_objects)
-            + len(result.collision_instance_objects)
-        )
         self.report(
             {"INFO"},
-            f"Imported {asset.display_name}: {total_triangles:,} triangles, "
-            f"{visual_prop_count:,} "
-            "authored visual prop occurrence(s) "
+            f"Imported {asset.display_name}: "
+            f"{result.visible_triangle_count:,} triangles, "
+            f"{len(result.prop_objects):,} placed object(s) "
             f"({len(result.static_instance_objects):,} static, "
-            f"{len(result.collision_instance_objects):,} collision-backed), "
+            f"{len(result.collision_instance_objects):,} collision-backed, "
+            f"{len(result.placed_objects):,} pickups, doors and others), "
             f"{result.unique_mesh_count:,} unique leaf "
             f"mesh(es), {texture_status}",
         )
+        return {"FINISHED"}
+
+
+class KZ_OT_show_level_from_view(bpy.types.Operator):
+    """Use the level's fog at the current viewpoint and center the sky on it"""
+
+    bl_idname = "kz.show_level_from_view"
+    bl_label = "Fog and Sky From Here"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return bool(native_level_collections(context.scene))
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        space = context.space_data
+        region = getattr(space, "region_3d", None)
+        lens_owners = [] if region is None else [space]
+        if region is not None and region.view_perspective != "CAMERA":
+            point = region.view_matrix.inverted().translation
+        elif context.scene.camera is not None:
+            point = context.scene.camera.matrix_world.translation
+            if context.scene.camera.type == "CAMERA":
+                lens_owners.append(context.scene.camera.data)
+        else:
+            self.report({"ERROR"}, "The scene has no camera")
+            return {"CANCELLED"}
+        fogs = []
+        for level in native_level_collections(context.scene):
+            view, radius = show_native_level_from(level, point)
+            fogs.append(view.fog)
+            for owner in lens_owners:
+                owner.clip_end = max(owner.clip_end, radius * 1.1)
+        fog = fogs[-1]
+        self.report(
+            {"INFO"},
+            "No fog here"
+            if fog is None
+            else f"Fog from {fog.start:g} to {fog.end:g} m",
+        )
+        return {"FINISHED"}
+
+
+class KZ_OT_show_level_without_fog(bpy.types.Operator):
+    """Turn the fog off and center the sky on the level again"""
+
+    bl_idname = "kz.show_level_without_fog"
+    bl_label = "No Fog"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        return bool(native_level_collections(context.scene))
+
+    def execute(self, context: bpy.types.Context) -> set[str]:
+        for level in native_level_collections(context.scene):
+            show_native_level_as_imported(level)
         return {"FINISHED"}
 
 
@@ -1220,7 +1281,12 @@ class KZ_OT_import_texture(bpy.types.Operator):
                     "Scan the configured ISO before importing"
                 )
             asset = _selected_texture(context)
-            image = import_native_texture(catalog.source_path, asset.path)
+            image = import_native_texture(
+                catalog.source_path,
+                asset.path,
+                texture_name=asset.texture_name,
+                texture_token=asset.texture_token,
+            )
         except (KZAssetError, ValueError) as exc:
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
@@ -1326,14 +1392,11 @@ class KZ_PT_material_preview(_KZ_CatalogSubPanel, bpy.types.Panel):
     def draw(self, context: bpy.types.Context) -> None:
         material_box = self.layout.column()
         material_box.prop(context.scene, "kz_use_standard_view_transform")
-        material_box.prop(context.scene, "kz_material_artist_lightmaps")
+        material_box.prop(context.scene, "kz_material_compose_layers")
         material_box.prop(context.scene, "kz_material_artist_fallback")
-        if (
-            context.scene.kz_material_artist_lightmaps
-            or context.scene.kz_material_artist_fallback
-        ):
+        if context.scene.kz_material_artist_fallback:
             material_box.label(
-                text="Artist modes are approximations, not native output",
+                text="Fallback textures are not what the game shows",
                 icon="INFO",
             )
 
@@ -1353,7 +1416,7 @@ class KZ_PT_import_map(_KZ_CatalogSubPanel, bpy.types.Panel):
         if catalog.maps:
             map_box.prop(context.scene, "kz_map_asset", text="Map")
             map_box.label(
-                text="Includes authored static prop placements",
+                text="Includes everything that the level places",
                 icon="INFO",
             )
             map_box.prop(context.scene, "kz_import_map_textures")
@@ -1368,6 +1431,12 @@ class KZ_PT_import_map(_KZ_CatalogSubPanel, bpy.types.Panel):
             )
         else:
             map_box.label(text="No importable maps were cached")
+        if native_level_collections(context.scene):
+            row = map_box.row(align=True)
+            row.operator(
+                KZ_OT_show_level_from_view.bl_idname, icon="HIDE_OFF"
+            )
+            row.operator(KZ_OT_show_level_without_fog.bl_idname)
 
 
 class KZ_PT_import_model(_KZ_CatalogSubPanel, bpy.types.Panel):
@@ -1539,6 +1608,8 @@ _CLASSES = (
     KZ_OT_select_animation_bank,
     KZ_OT_set_animation_clip_selection,
     KZ_OT_import_map,
+    KZ_OT_show_level_from_view,
+    KZ_OT_show_level_without_fog,
     KZ_OT_import_model,
     KZ_OT_import_texture,
     KZ_PT_tools,
@@ -1624,14 +1695,15 @@ def register() -> None:
         ),
         default=True,
     )
-    bpy.types.Scene.kz_material_artist_lightmaps = BoolProperty(
-        name="Artist Lightmap Layers",
+    bpy.types.Scene.kz_material_compose_layers = BoolProperty(
+        name="Compose Material Layers",
         description=(
-            "Compose LAYERBUMPDOT3 scalar layers (usually baked shading on "
-            "UV1) over WRITE base textures. Artist approximation: not yet "
-            "verified against GS output for this family"
+            "Combine all texture layers of a material with the game's own "
+            "blend equations, including baked light, blend weights and "
+            "vertex colors. Reflections are left out, and fog is off until "
+            "asked for. Turn off to show a single layer"
         ),
-        default=False,
+        default=True,
     )
     bpy.types.Scene.kz_material_artist_fallback = BoolProperty(
         name="Artist Fallback Textures",
@@ -1645,7 +1717,7 @@ def register() -> None:
 
 def unregister() -> None:
     del bpy.types.Scene.kz_material_artist_fallback
-    del bpy.types.Scene.kz_material_artist_lightmaps
+    del bpy.types.Scene.kz_material_compose_layers
     del bpy.types.Scene.kz_use_standard_view_transform
     del bpy.types.Scene.kz_last_native_model
     del bpy.types.Scene.kz_last_native_level
