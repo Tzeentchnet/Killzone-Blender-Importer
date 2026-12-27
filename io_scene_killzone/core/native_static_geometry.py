@@ -48,6 +48,8 @@ class NativeStaticVertex:
     raw_position: tuple[int, int, int]
     position: tuple[float, float, float]
     normal: tuple[float, float, float]
+    # How long the disc's normal is. The game does not make it 1.
+    normal_length: float
     adc: bool
     color: tuple[int, int, int, int] | None
     raw_coordinates: tuple[tuple[int, int], ...]
@@ -135,6 +137,11 @@ def _normalized_packed_normal(word: int) -> tuple[float, float, float]:
     if length == 0.0:
         raise CoreFormatError("Static packet contains a zero packed normal")
     return (x / length, y / length, z / length)
+
+
+def _packed_normal_length(word: int) -> float:
+    parts = (((word >> shift) & 0x1F) - 15 for shift in (0, 5, 10))
+    return math.hypot(*parts) / 15.0
 
 
 def _raw_bounds(
@@ -399,6 +406,7 @@ def decode_static_packet(
                 raw_position=raw_position,
                 position=position,
                 normal=_normalized_packed_normal(normal_words[index]),
+                normal_length=_packed_normal_length(normal_words[index]),
                 adc=bool(normal_words[index] & 0x8000),
                 color=colors[index] if colors is not None else None,
                 raw_coordinates=raw_coordinate_tuple,

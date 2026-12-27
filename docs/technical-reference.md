@@ -309,8 +309,9 @@ vertices, and tracks themselves, right after the list of chunk sizes, even where
 `General.No streaming` is 0. The frontend Core `menuscript.frontend.core` holds 5
 static meshes, 4 characters, 2 pistols, and 17 clips. Besides the 19 loading
 screens, these files have 200 textures: 103 in the frontend Core, 76 in
-`menuscript.online.core`, and 21 in three others. The 137 with a name of their
-own (`General.Name is identifier`) are pictures of the menu.
+`menuscript.online.core`, and 21 in three others. 146 of them have a name of
+their own (`General.Name is identifier`). 9 of these are empty, and the other 137
+are pictures of the menu.
 
 #### Objects in the paired files
 
@@ -468,7 +469,13 @@ ADC. The exporter centered them on 15: on 1.28 million triangles that lie flat
 along an axis, the normal is within 0.08 degrees (median) of the triangle's own
 that way. The game reads them as `(n - 15.5) / 15.5` (`0x00407E90`) and does not
 normalize them, which turns them by up to 3 degrees. Mesh normals in Blender use
-15. The light of an object is computed with the game's reading.
+15.
+
+The normals are not one unit long on the disc either: over 8.2 million vertices,
+`|n - 15| / 15` is 0.89 to 1, with a median of 0.95. That matters for the light of
+an object, which grows with the square. The importer stores how much shorter than 1
+each normal is as the attribute `Native Normal Shortness`, and computes the light
+with the normal that the game reads.
 
 ADC topology is verified for this subset. The first two vertices of every
 packet have ADC set. A later set ADC bit suppresses the current triangle
@@ -1329,7 +1336,8 @@ footer, exact directory identity, and all 16 source matrix values plus their
 original `f32` bit pattern.
 
 Each static mesh can contain `Native UV0`, `Native UV1`, `Native V4-8`,
-`killzone_adc`, and `killzone_material_id` data when present in the source.
+`killzone_adc`, and `killzone_material_id` data when present in the source, and
+has `Native Normal Shortness`.
 The `Native UV*` Blender layers contain `(u, 1-v)` host coordinates while the
 core parser retains the original source values. Native Materials are assigned
 per face, and exactly decoded selected textures become persistent packed

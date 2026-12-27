@@ -16,6 +16,7 @@ import bpy
 from io_scene_killzone.native_layer_nodes import (
     NATIVE_BLEND_WEIGHTS_ATTRIBUTE,
     NATIVE_LIGHT_NORMAL_PROPERTY,
+    NATIVE_NORMAL_SHORTNESS_ATTRIBUTE,
     NATIVE_ZONE_LIGHT_PROPERTIES,
     native_fog_group,
     set_native_fog_distance_factor,
@@ -45,6 +46,7 @@ class _Evaluator:
         normal: tuple[float, float, float] = (0.0, 0.0, 1.0),
         properties: dict[str, tuple[float, ...]] | None = None,
         distance: float = 0.0,
+        shortness: float = 0.0,
     ) -> None:
         self.images = images
         self.color = color
@@ -54,6 +56,7 @@ class _Evaluator:
         self.normal = normal
         self.properties = properties or {}
         self.distance = distance
+        self.shortness = shortness
         self.group: bpy.types.Node | None = None
 
     def value(self, socket: bpy.types.NodeSocket) -> object:
@@ -110,6 +113,12 @@ class _Evaluator:
             # object that is not an instance, both types read the same.
             values = self.properties.get(node.attribute_name, (0.0,) * 4)
             return values[3] if socket.name == "Alpha" else values[:3]
+        if (
+            kind == "ShaderNodeAttribute"
+            and node.attribute_name == NATIVE_NORMAL_SHORTNESS_ATTRIBUTE
+        ):
+            assert socket.name == "Factor"
+            return self.shortness
         if kind == "ShaderNodeAttribute":
             assert node.attribute_name == NATIVE_BLEND_WEIGHTS_ATTRIBUTE
             if socket.name == "Alpha":
@@ -213,6 +222,8 @@ def _compose(
     backfacing: float = 0.0,
     zone_light: tuple[float, ...] | None = None,
     normal: tuple[float, float, float] = (0.0, 0.0, 1.0),
+    normal_correction: tuple[float, ...] = (0.0, 0.0, 0.0, 1.0),
+    shortness: float = 0.0,
     distance: float = 0.0,
 ) -> tuple[bpy.types.Material, float, float, float]:
     """Return the material, display color, opacity and filter.
@@ -271,8 +282,9 @@ def _compose(
                 NATIVE_ZONE_LIGHT_PROPERTIES, zone_light or ()
             )
         }
-        | {NATIVE_LIGHT_NORMAL_PROPERTY: (0.0, 0.0, 0.0, 1.0)},
+        | {NATIVE_LIGHT_NORMAL_PROPERTY: normal_correction},
         distance,
+        shortness,
     )
     def encoded(value: float) -> float:
         return value ** (1.0 / NATIVE_DISPLAY_GAMMA)
@@ -491,6 +503,23 @@ def check_native_zone_light() -> None:
             normal=normal,
         )
         _near(color, 150 / 255 * light)
+
+    # The game does not make the normals of static meshes one unit long, so
+    # even the same light from all sides is darker than that. Here, the parts of
+    # the normal are 24, 5, and 21.
+    parts = (24, 5, 21)
+    length = math.hypot(*(part - 15 for part in parts))
+    _, color, _, _ = _compose(
+        [_layer(0, _WRITE, color_source_mode=2)],
+        [(150, 255)],
+        zone_light=(0.8,) * 6,
+        normal=tuple((part - 15) / length for part in parts),
+        normal_correction=(-1 / 31, -1 / 31, -1 / 31, 30 / 31),
+        shortness=1.0 - length / 15.0,
+    )
+    game = sum(((part - 15.5) / 15.5) ** 2 for part in parts)
+    assert game < 0.95
+    _near(color, 150 / 255 * 0.8 * game)
 
     # Standalone models have no place, so their light is 1.
     material, color, _, _ = _compose(

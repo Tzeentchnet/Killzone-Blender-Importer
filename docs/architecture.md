@@ -952,7 +952,7 @@ docs/
 | Import without fog, and set it for a viewpoint on demand | The fog of the game depends on the camera. |
 | Pose animated level objects without an Armature | A level has dozens of them, and the model can still be imported with its bones. |
 | Draw grass as instances on points | The largest field has 17,138 clumps. |
-| Correct static normals by 15, and add the game's own error only to its light | The exporter centered the 5-bit parts on 15. The game reads them around 15.5, which matters only where its light is copied. |
+| Correct static normals by 15, and add the game's own error only to its light | The exporter centered the 5-bit parts on 15. The game reads them around 15.5 and does not make them one unit long, which matters only where its light is copied. |
 | Pack decoded images | Blender pixel buffers otherwise may not survive reopening. |
 | Use one rigid weight per skinned target | Matches the verified selector semantics. |
 | Require full Skeleton coverage for automatic batch clips | Avoids silently binding unrelated animation banks. |

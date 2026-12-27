@@ -11,7 +11,10 @@ from mathutils import Matrix, Vector
 from .core.native_level import NativeStaticResourceNode
 from .core.native_skinned_model import NativeSkinnedResourceNode
 from .native_blender_data import build_native_mesh, set_attribute_values
-from .native_layer_nodes import NATIVE_BLEND_WEIGHTS_ATTRIBUTE
+from .native_layer_nodes import (
+    NATIVE_BLEND_WEIGHTS_ATTRIBUTE,
+    NATIVE_NORMAL_SHORTNESS_ATTRIBUTE,
+)
 
 
 def native_object_matrix(values: tuple[float, ...]) -> Matrix:
@@ -76,6 +79,7 @@ def build_static_mesh(
 
     positions: list[tuple[float, float, float]] = []
     normals: list[tuple[float, float, float]] = []
+    shortness: list[float] = []
     colors: list[tuple[int, int, int, int] | None] = []
     coordinates: list[tuple[tuple[float, float], ...]] = []
     adc_values: list[bool] = []
@@ -90,6 +94,7 @@ def build_static_mesh(
         for vertex in packet.vertices:
             positions.append(vertex.position)
             normals.append(vertex.normal)
+            shortness.append(1.0 - vertex.normal_length)
             colors.append(vertex.color)
             coordinates.append(vertex.coordinates)
             adc_values.append(vertex.adc)
@@ -145,6 +150,9 @@ def build_static_mesh(
         colors=colors,
     )
     set_attribute_values(mesh, "killzone_adc", "BOOLEAN", "POINT", adc_values)
+    set_attribute_values(
+        mesh, NATIVE_NORMAL_SHORTNESS_ATTRIBUTE, "FLOAT", "POINT", shortness
+    )
     if any(weights):
         # 128 is 1.0. Layers use these as alpha, one byte each.
         attribute = mesh.attributes.new(

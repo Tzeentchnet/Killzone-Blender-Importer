@@ -30,8 +30,11 @@ NATIVE_ZONE_LIGHT_PROPERTIES = (
     "killzone_zone_light_pos_z",
 )
 # The game's normals of static meshes are a little off. They are the right ones
-# times the last number, plus the first three.
+# in the length that the disc has, times the last number, plus the first three.
 NATIVE_LIGHT_NORMAL_PROPERTY = "killzone_zone_light_normal"
+# How much shorter than 1 the disc's normal of a vertex is. Blender reads 0 on
+# meshes that do not have it, such as skinned ones, whose normals are not.
+NATIVE_NORMAL_SHORTNESS_ATTRIBUTE = "Native Normal Shortness"
 NATIVE_ZONE_LIGHT_GROUP = "Killzone Zone Light"
 
 NATIVE_FOG_GROUP = "Killzone Fog"
@@ -362,10 +365,20 @@ def native_zone_light_group() -> bpy.types.NodeTree:
         ),
         "Front Normal",
     )
+    shortness = graph.add(
+        "ShaderNodeAttribute", "Normal Shortness", (-1000.0, 640.0)
+    )
+    shortness.attribute_type = "GEOMETRY"
+    shortness.attribute_name = NATIVE_NORMAL_SHORTNESS_ATTRIBUTE
+    length = graph.multiply(
+        offset.outputs["Alpha"],
+        graph.invert(shortness.outputs["Factor"], "Stored Length"),
+        "Length In The Game",
+    )
     normal = graph.vector(
         "ADD",
         "Game Normal",
-        graph.scale(turned, offset.outputs["Alpha"], "Shorter Normal"),
+        graph.scale(turned, length, "Shorter Normal"),
         offset.outputs["Vector"],
     )
 

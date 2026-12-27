@@ -31,6 +31,7 @@ from io_scene_killzone.core.native_zones import (
 from io_scene_killzone.native_layer_nodes import (
     NATIVE_FOG_GROUP,
     NATIVE_LIGHT_NORMAL_PROPERTY,
+    NATIVE_NORMAL_SHORTNESS_ATTRIBUTE,
     NATIVE_ZONE_LIGHT_PROPERTIES,
 )
 from io_scene_killzone.native_level_io import (
@@ -361,6 +362,11 @@ def check_native_level_objects(
         (1 / 31, -1 / 31, -1 / 31, 30 / 31),
     )
     _near(door[NATIVE_LIGHT_NORMAL_PROPERTY], (0.0, 0.0, 0.0, 1.0))
+    # The mesh has how much shorter than 1 they are. Skinned ones are not.
+    shortness = pickup.data.attributes[NATIVE_NORMAL_SHORTNESS_ATTRIBUTE]
+    assert len(shortness.data) == len(pickup.data.vertices)
+    _near((shortness.data[0].value,), (1 / 15,))
+    assert NATIVE_NORMAL_SHORTNESS_ATTRIBUTE not in door.data.attributes
     # A model without a place gets no light, but must not be black.
     for name in NATIVE_ZONE_LIGHT_PROPERTIES:
         _near(result.unplaced_objects[0][name], (1.0, 1.0, 1.0))

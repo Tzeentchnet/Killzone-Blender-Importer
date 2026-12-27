@@ -180,6 +180,7 @@ def _synthetic_static_resource(
             raw_position=(index & 1, index >> 1, 0),
             position=position,
             normal=(0.0, 0.0, 1.0),
+            normal_length=14.0 / 15.0,
             adc=False,
             color=None,
             raw_coordinates=(

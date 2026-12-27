@@ -57,6 +57,7 @@ SORT_MODES = ("off", "front-to-back", "back-to-front")
 
 # The game reads the parts of a static mesh's normal, 0 to 31, as if their
 # middle were 15.5. It is 15, so its normals are these times 30/31, less 1/31.
+# The mesh has how long each one is on the disc, which counts, too.
 _NORMAL_SCALE = 30.0 / 31.0
 _NORMAL_OFFSET = Vector((-1.0 / 31.0,) * 3)
 _NEUTRAL_LIGHT = ((1.0, 1.0, 1.0),) * 6

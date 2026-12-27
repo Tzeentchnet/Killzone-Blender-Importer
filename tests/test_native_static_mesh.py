@@ -8,6 +8,10 @@ import unittest
 
 from io_scene_killzone.core.core_format import core_header_prefix_size
 from io_scene_killzone.core.errors import CoreFormatError
+from io_scene_killzone.core.native_static_geometry import (
+    _normalized_packed_normal,
+    _packed_normal_length,
+)
 from io_scene_killzone.core.native_static_mesh import (
     parse_native_static_mesh,
 )
@@ -95,6 +99,17 @@ class NativeStaticMeshTests(unittest.TestCase):
             CoreFormatError, "property descriptor"
         ):
             parse_native_static_mesh(bytes(damaged), corestream)
+
+    def test_length_brings_back_the_normal_that_the_game_reads(self) -> None:
+        for parts in ((15, 15, 30), (24, 5, 21), (15, 6, 26), (0, 15, 15)):
+            word = parts[0] | parts[1] << 5 | parts[2] << 10
+            # The high bit is not part of the normal.
+            for bits in (word, word | 0x8000):
+                length = _packed_normal_length(bits)
+                for value, part in zip(_normalized_packed_normal(bits), parts):
+                    self.assertAlmostEqual(
+                        value * length * 30 / 31 - 1 / 31, (part - 15.5) / 15.5
+                    )
 
 
 if __name__ == "__main__":
