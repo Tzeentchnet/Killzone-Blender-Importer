@@ -82,23 +82,38 @@ known unknowns, see the
 
 ## Screenshots
 
+### Levels from a player's viewpoint
+
+Imported levels seen from where a player stands. Each picture is an EEVEE
+render of the level after **Import Map** and the fog and sky of that place
+(**Fog and Sky From Here**), with a camera and no added lights or retouching.
+
+![Jungle camp with palms, tents, and a low sun in Hunting the Traitor - Area 3](docs/images/HuntingTheTraitor_PlayerView.jpg)
+
+*`7. Hunting the Traitor - Area 3`*
+
+| `1. Helghast Assault - Trenches` | `3. New Allies - Station` | `10. Onwards and Upwards - Mountain Pass` |
+|---|---|---|
+| <img src="docs/images/Trenches_PlayerView.jpg" alt="Trench with dead trees and ruins under an orange sky"> | <img src="docs/images/Station_PlayerView.jpg" alt="Monorail station with stairs, tracks, and a platform"> | <img src="docs/images/MountainPass_PlayerView.jpg" alt="Snowy base with a landing pad and a gun emplacement in fog"> |
+
 ### KZ Tools workflow
 
 The sidebar provides cached selectors for maps, static or skinned models, and
-standalone textures.
+standalone textures. Once a map is imported, it also has buttons for the
+level's fog and sky.
 
 <p align="center">
   <img
     src="docs/images/Addon_UI.png"
-    alt="Killzone Asset Tools sidebar with Material Preview, Import Map, Import Model, and Import Texture panels"
+    alt="Killzone Asset Tools sidebar with Material Preview, Import Map, Import Model with its animation clips, and Import Texture panels"
     width="377"
   >
 </p>
 
 ### Imported map
 
-`1. Helghast Assault - HQ Grounds` imported with packed native textures and
-bounded visible material previews:
+`1. Helghast Assault - HQ Grounds` from above, without fog, with every object
+that the level places and all texture layers of its materials combined:
 
 ![Imported Helghast Assault HQ Grounds map](docs/images/HelghastAssaultHQ_ImportedMap.png)
 

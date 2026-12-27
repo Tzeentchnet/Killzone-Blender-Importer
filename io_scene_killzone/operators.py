@@ -1432,7 +1432,8 @@ class KZ_PT_import_map(_KZ_CatalogSubPanel, bpy.types.Panel):
         else:
             map_box.label(text="No importable maps were cached")
         if native_level_collections(context.scene):
-            row = map_box.row(align=True)
+            # The first label needs more than half of a default-width sidebar.
+            row = map_box.split(factor=0.65, align=True)
             row.operator(
                 KZ_OT_show_level_from_view.bl_idname, icon="HIDE_OFF"
             )
