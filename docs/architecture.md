@@ -3,8 +3,7 @@
 [Back to the project overview](../README.md)
 
 This document describes the implemented architecture of Killzone Asset Tools
-after version 0.16.0, as it is in this repository. The changes since then are
-not released yet.
+version 0.17.0.
 
 Format layouts, corpus measurements, decoding equations, and detailed runtime
 evidence belong in the [technical reference](./technical-reference.md). This

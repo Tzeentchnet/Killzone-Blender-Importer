@@ -145,7 +145,11 @@ def _level_image_name(
 
 
 def _existing_level_images() -> dict[tuple[str, str, str, str], bpy.types.Image]:
-    """Index images from earlier imports for exact-content reuse."""
+    """Index images from earlier imports for exact-content reuse.
+
+    Version 0.16.0 and older stored the same pixels with straight alpha, which
+    turns opaque texels black. Those stay with the materials that use them.
+    """
 
     existing: dict[tuple[str, str, str, str], bpy.types.Image] = {}
     for image in bpy.data.images:
@@ -155,8 +159,10 @@ def _existing_level_images() -> dict[tuple[str, str, str, str], bpy.types.Image]
             image.get("killzone_palette_bank"),
             image.get("killzone_decoded_rgba_sha256"),
         )
-        if all(isinstance(value, str) for value in key) and (
-            image.packed_file is not None
+        if (
+            all(isinstance(value, str) for value in key)
+            and image.packed_file is not None
+            and image.alpha_mode == "CHANNEL_PACKED"
         ):
             existing.setdefault(key, image)
     return existing

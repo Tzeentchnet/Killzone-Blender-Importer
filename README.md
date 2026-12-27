@@ -15,14 +15,14 @@ known unknowns, see the
 
 ## Highlights
 
-- **Levels look like the game (next version)** — all texture layers of a
+- **Levels look like the game (0.17.0)** — all texture layers of a
   material are combined with the game's own blend equations, together with its
   baked light, light areas, vertex colors, and blend weights. A button shows
   the fog and the sky of any viewpoint.
-- **Everything that a level places (next version)** — pickups, destructible
+- **Everything that a level places (0.17.0)** — pickups, destructible
   and animated objects, control points, flags, sensors, lights, the sky, and
   grass are at their places. Nothing piles up at the world origin any more.
-- **Characters with heads, and the main menu (next version)** — characters
+- **Characters with heads, and the main menu (0.17.0)** — characters
   are listed by name and come with their head. The four menu characters and
   137 menu pictures can be imported, and the loading screens have their right
   colors.
@@ -161,8 +161,7 @@ generated packages, and probe output are excluded by
 
 ## Install in Blender
 
-The current add-on version is **0.16.0**. What the highlights call the next
-version is in this repository, but not released yet.
+The current add-on version is **0.17.0**.
 
 Build the extension package from the repository root:
 

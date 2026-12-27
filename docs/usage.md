@@ -36,6 +36,9 @@ Scan again when:
 - you upgrade from version 0.16.0 or earlier. The asset cache now uses schema 4,
   which adds the main menu and the names of characters and pictures.
 
+Maps and models that an older version imported do not change. Import them again
+to get the new materials and objects.
+
 If the scan skipped any files, **Show Skipped Candidates** in the add-on
 preferences lists each one and the reason. The popup shows the first 25; the
 full list is printed to the system console.
@@ -153,9 +156,10 @@ fake user. Select an Action in the Action Editor to play it.
 A clip is imported only if it covers every bone in the model's Skeleton. The
 add-on reports how many clips it skipped.
 
-For example, `entity.player.3rd.luger.core` contains 174 compatible clips. On
-the validation machine, importing all of them took about 18.5 seconds with the
-optimized writer, compared with an estimated 46 seconds with the legacy writer.
+For example, `entity.player.3rd.luger.core` contains 174 compatible clips. 162 of
+them are imported, and the other 12 are above the **Animation Tolerance**. On the
+validation machine, this took about 18.5 seconds with the optimized writer,
+compared with an estimated 46 seconds with the legacy writer.
 
 ### Animation preferences
 

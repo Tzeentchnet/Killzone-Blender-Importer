@@ -640,6 +640,13 @@ def _check_packed_level_images_and_reuse() -> None:
     )
     assert image_count == 1
 
+    # A file from version 0.16.0 has the same pixels with straight alpha.
+    first_image.alpha_mode = "STRAIGHT"
+    _, third_image = build()
+    assert third_image != first_image
+    assert third_image.alpha_mode == "CHANNEL_PACKED"
+    assert first_image.alpha_mode == "STRAIGHT"
+
 
 def _saved_image_names() -> set[str]:
     """Save a copy of the session and list the images Blender kept."""
